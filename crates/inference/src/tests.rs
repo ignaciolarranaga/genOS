@@ -13,10 +13,14 @@ fn chunks(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+fn grouped(items: &[(&str, u32)]) -> Vec<(String, u32)> {
+    items.iter().map(|(s, n)| ((*s).to_owned(), *n)).collect()
+}
+
 struct Collect(Vec<String>);
 
 impl ChunkSink for Collect {
-    fn on_chunk(&mut self, chunk: &str) -> ChunkControl {
+    fn on_chunk(&mut self, chunk: &str, _tokens: u32) -> ChunkControl {
         self.0.push(chunk.to_owned());
         ChunkControl::Continue
     }
@@ -25,7 +29,7 @@ impl ChunkSink for Collect {
 struct StopAfter(usize);
 
 impl ChunkSink for StopAfter {
-    fn on_chunk(&mut self, _chunk: &str) -> ChunkControl {
+    fn on_chunk(&mut self, _chunk: &str, _tokens: u32) -> ChunkControl {
         if self.0 == 0 {
             return ChunkControl::Stop;
         }
@@ -158,7 +162,12 @@ fn well_behaved_engine_reports_token_budget_reached() {
 
 #[test]
 fn runaway_engine_cannot_exceed_token_budget() {
-    let engine = FakeEngine::new([FakeOutcome::Runaway(chunks(&["a", "b", "c", "d"]))]);
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[
+        ("a", 1),
+        ("b", 1),
+        ("c", 1),
+        ("d", 1),
+    ]))]);
     assert_eq!(
         run(&engine, &request(2)),
         Err(EngineError::TokenBudgetExceeded)
@@ -171,7 +180,11 @@ fn runaway_engine_cannot_exceed_output_bytes() {
         max_output_bytes: 5,
         ..Limits::default()
     };
-    let engine = FakeEngine::new([FakeOutcome::Runaway(chunks(&["abc", "def", "ghi"]))]);
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[
+        ("abc", 1),
+        ("def", 1),
+        ("ghi", 1),
+    ]))]);
     let result = generate_bounded(
         &engine,
         &request(16),
@@ -259,6 +272,8 @@ fn errors_do_not_echo_prompt_or_output() {
         EngineError::Cancelled,
         EngineError::OutputLimitExceeded,
         EngineError::TokenBudgetExceeded,
+        EngineError::ProtocolViolation,
+        EngineError::ContractMismatch { found: 9 },
         EngineError::Unavailable,
         EngineError::Internal { code: 3 },
     ]
@@ -275,4 +290,115 @@ fn engine_is_usable_as_shared_trait_object() {
     assert_send_sync::<dyn LlmEngine>();
     let engine: Arc<dyn LlmEngine> = Arc::new(FakeEngine::single("{}"));
     assert_eq!(engine.info().contract_version, CONTRACT_VERSION);
+}
+
+#[test]
+fn grouped_chunks_count_declared_tokens() {
+    let engine = FakeEngine::new([FakeOutcome::Grouped(grouped(&[("ab", 2), ("cde", 3)]))]);
+    let result = run(&engine, &request(5));
+    assert_eq!(
+        result,
+        Ok(GenerationResponse {
+            text: "abcde".to_owned(),
+            tokens: 5,
+            finish: FinishReason::EndOfOutput,
+        })
+    );
+}
+
+#[test]
+fn well_behaved_grouped_engine_stops_before_crossing_budget() {
+    let engine = FakeEngine::new([FakeOutcome::Grouped(grouped(&[("ab", 2), ("cde", 3)]))]);
+    assert_eq!(
+        run(&engine, &request(4)),
+        Ok(GenerationResponse {
+            text: "ab".to_owned(),
+            tokens: 2,
+            finish: FinishReason::TokenBudgetReached,
+        })
+    );
+}
+
+#[test]
+fn runaway_grouped_chunk_crossing_budget_is_rejected_whole() {
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[("ab", 2), ("cde", 3)]))]);
+    assert_eq!(
+        run(&engine, &request(4)),
+        Err(EngineError::TokenBudgetExceeded)
+    );
+}
+
+#[test]
+fn runaway_reaching_budget_exactly_is_accepted() {
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[("ab", 2), ("cd", 2)]))]);
+    assert_eq!(run(&engine, &request(4)).map(|r| r.tokens), Ok(4));
+}
+
+#[test]
+fn non_empty_chunk_declaring_zero_tokens_is_a_protocol_violation() {
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[("a", 1), ("sneaky", 0)]))]);
+    assert_eq!(
+        run(&engine, &request(8)),
+        Err(EngineError::ProtocolViolation)
+    );
+}
+
+#[test]
+fn under_reporting_adapter_is_still_stopped_by_byte_bound() {
+    // Declares one token per huge chunk: the token budget cannot catch it,
+    // the adapter-independent byte bound must.
+    let limits = Limits {
+        max_output_bytes: 1024,
+        ..Limits::default()
+    };
+    let big = "x".repeat(600);
+    let engine = FakeEngine::new([FakeOutcome::Runaway(vec![(big.clone(), 1), (big, 1)])]);
+    let result = generate_bounded(
+        &engine,
+        &request(8),
+        &limits,
+        &CancellationToken::new(),
+        None,
+    );
+    assert_eq!(result, Err(EngineError::OutputLimitExceeded));
+}
+
+#[test]
+fn runaway_adapter_ignoring_cancellation_returns_no_output() {
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[
+        ("a", 1),
+        ("b", 1),
+        ("c", 1),
+    ]))]);
+    let cancel = CancellationToken::new();
+    let mut cancel_after_first = CancelOnFirst(cancel.clone());
+    let result = generate_bounded(
+        &engine,
+        &request(8),
+        &Limits::default(),
+        &cancel,
+        Some(&mut cancel_after_first),
+    );
+    assert_eq!(result, Err(EngineError::Cancelled));
+}
+
+struct CancelOnFirst(CancellationToken);
+
+impl ChunkSink for CancelOnFirst {
+    fn on_chunk(&mut self, _chunk: &str, _tokens: u32) -> ChunkControl {
+        self.0.cancel();
+        ChunkControl::Continue
+    }
+}
+
+#[test]
+fn contract_version_mismatch_is_rejected_before_calling_engine() {
+    let engine = FakeEngine::single("{}").with_contract_version(CONTRACT_VERSION + 1);
+    assert_eq!(
+        run(&engine, &request(4)),
+        Err(EngineError::ContractMismatch {
+            found: CONTRACT_VERSION + 1
+        })
+    );
+    assert!(engine.requests().is_empty());
 }

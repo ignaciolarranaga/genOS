@@ -17,6 +17,34 @@
 //!   synchronous and must be called off the UI thread. Cancellation is
 //!   cooperative through a [`CancellationToken`] that is shareable across threads.
 //!   An async facade can wrap this later without changing the contract.
+//!
+//! # Accounting contract
+//!
+//! Each chunk is delivered together with the number of tokens it contains
+//! ([`ChunkSink::on_chunk`]), so engines may group tokens. Trusted code
+//! enforces, per call:
+//!
+//! * **Bytes (hard bound, adapter-independent):** the running total of chunk
+//!   bytes never exceeds [`Limits::max_output_bytes`]. A chunk that would cross
+//!   the limit is rejected whole, and the call fails with
+//!   [`EngineError::OutputLimitExceeded`].
+//! * **Tokens (adapter-reported):** the running total of *declared* tokens never
+//!   exceeds the request's `max_output_tokens`. A chunk whose declared count
+//!   would cross the budget is rejected whole, and the call fails with
+//!   [`EngineError::TokenBudgetExceeded`]. A non-empty chunk declaring zero
+//!   tokens is a protocol violation ([`EngineError::ProtocolViolation`]). Token
+//!   counts cannot be verified independently of the engine's tokenizer, so an
+//!   adapter that under-reports is still stopped by the byte bound. That bound,
+//!   not the token budget, is the security limit.
+//!
+//! # Cancellation limits
+//!
+//! Cancellation is cooperative. Trusted code checks the token before the call
+//! and on every chunk, and it never returns output after cancellation. It
+//! cannot pre-empt an adapter that blocks without yielding chunks or polling
+//! the token. Callers must run generation on a worker thread and may abandon
+//! it after a host-defined deadline. Adapters are trusted code that is reviewed
+//! like the rest of the runtime. Model *output* is never trusted.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -118,8 +146,16 @@ pub enum EngineError {
     Cancelled,
     /// Streamed output exceeded `Limits::max_output_bytes`.
     OutputLimitExceeded,
-    /// The engine streamed more chunks than the token budget allowed.
+    /// The engine declared more tokens than the request's budget allows.
     TokenBudgetExceeded,
+    /// The engine broke the streaming contract (for example, a non-empty chunk
+    /// declaring zero tokens).
+    ProtocolViolation,
+    /// The engine implements a different [`CONTRACT_VERSION`]; it was not called.
+    ContractMismatch {
+        /// Version reported by the engine.
+        found: u32,
+    },
     /// The engine is not provisioned or not ready (for example, no model file).
     Unavailable,
     /// The engine failed internally. `code` is adapter-defined and opaque.
@@ -136,6 +172,11 @@ impl core::fmt::Display for EngineError {
             Self::Cancelled => f.write_str("generation cancelled"),
             Self::OutputLimitExceeded => f.write_str("generation output exceeded byte limit"),
             Self::TokenBudgetExceeded => f.write_str("generation exceeded token budget"),
+            Self::ProtocolViolation => f.write_str("inference engine violated streaming contract"),
+            Self::ContractMismatch { found } => write!(
+                f,
+                "inference engine implements contract {found}, expected {CONTRACT_VERSION}"
+            ),
             Self::Unavailable => f.write_str("inference engine unavailable"),
             Self::Internal { code } => write!(f, "inference engine internal error {code}"),
         }
@@ -159,7 +200,7 @@ pub enum FinishReason {
 pub struct GenerationResponse {
     /// Complete untrusted output text.
     pub text: String,
-    /// Number of chunks (tokens) produced.
+    /// Total tokens declared by the engine across accepted chunks.
     pub tokens: u32,
     /// How generation ended.
     pub finish: FinishReason,
@@ -189,8 +230,10 @@ pub enum ChunkControl {
 
 /// Receives streamed output chunks from an engine.
 pub trait ChunkSink {
-    /// Called once per generated chunk (token or token group).
-    fn on_chunk(&mut self, chunk: &str) -> ChunkControl;
+    /// Called once per generated chunk. `tokens` is the number of tokens in
+    /// `chunk` (at least 1 for a non-empty chunk). See the accounting contract
+    /// in the crate docs.
+    fn on_chunk(&mut self, chunk: &str, tokens: u32) -> ChunkControl;
 }
 
 /// A local model engine adapter.
@@ -259,7 +302,7 @@ struct BoundedSink<'a, 'p> {
 }
 
 impl ChunkSink for BoundedSink<'_, '_> {
-    fn on_chunk(&mut self, chunk: &str) -> ChunkControl {
+    fn on_chunk(&mut self, chunk: &str, tokens: u32) -> ChunkControl {
         if self.violation.is_some() {
             return ChunkControl::Stop;
         }
@@ -267,7 +310,11 @@ impl ChunkSink for BoundedSink<'_, '_> {
             self.violation = Some(EngineError::Cancelled);
             return ChunkControl::Stop;
         }
-        if self.tokens >= self.max_tokens {
+        if tokens == 0 && !chunk.is_empty() {
+            self.violation = Some(EngineError::ProtocolViolation);
+            return ChunkControl::Stop;
+        }
+        if self.tokens.saturating_add(tokens) > self.max_tokens {
             self.violation = Some(EngineError::TokenBudgetExceeded);
             return ChunkControl::Stop;
         }
@@ -276,9 +323,9 @@ impl ChunkSink for BoundedSink<'_, '_> {
             return ChunkControl::Stop;
         }
         self.text.push_str(chunk);
-        self.tokens += 1;
+        self.tokens += tokens;
         if let Some(forward) = self.forward.as_mut()
-            && forward.on_chunk(chunk) == ChunkControl::Stop
+            && forward.on_chunk(chunk, tokens) == ChunkControl::Stop
         {
             self.violation = Some(EngineError::Cancelled);
             return ChunkControl::Stop;
@@ -296,9 +343,12 @@ impl ChunkSink for BoundedSink<'_, '_> {
 /// # Errors
 ///
 /// * [`EngineError::InvalidRequest`] if validation fails (engine not called).
+/// * [`EngineError::ContractMismatch`] if the engine reports another contract
+///   version (engine not called).
 /// * [`EngineError::Cancelled`] if `cancel` fires before or during generation.
-/// * [`EngineError::OutputLimitExceeded`] / [`EngineError::TokenBudgetExceeded`]
-///   if the engine exceeds bounds, even if it ignores [`ChunkControl::Stop`].
+/// * [`EngineError::OutputLimitExceeded`] / [`EngineError::TokenBudgetExceeded`] /
+///   [`EngineError::ProtocolViolation`] if the engine breaks the accounting
+///   contract, even if it ignores [`ChunkControl::Stop`].
 /// * Any error the engine itself returns.
 pub fn generate_bounded(
     engine: &dyn LlmEngine,
@@ -308,6 +358,10 @@ pub fn generate_bounded(
     progress: Option<&mut dyn ChunkSink>,
 ) -> Result<GenerationResponse, EngineError> {
     validate_request(request, limits).map_err(EngineError::InvalidRequest)?;
+    let found = engine.info().contract_version;
+    if found != CONTRACT_VERSION {
+        return Err(EngineError::ContractMismatch { found });
+    }
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }

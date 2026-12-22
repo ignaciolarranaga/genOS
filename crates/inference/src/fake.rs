@@ -10,19 +10,21 @@ use crate::{
 /// One scripted result for a single `generate` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeOutcome {
-    /// Stream these chunks in order, then finish with `EndOfOutput`.
-    ///
-    /// If the request's token budget is smaller than the number of chunks, the
-    /// fake stops at the budget and reports `TokenBudgetReached`, as a real
-    /// engine would.
+    /// Stream these chunks (one token each) in order, then finish with
+    /// `EndOfOutput`. Behaves like a correct engine: it stops before the token
+    /// budget would be exceeded and reports `TokenBudgetReached`.
     Chunks(Vec<String>),
-    /// Stream these chunks, ignoring `ChunkControl::Stop` and the token budget.
-    /// Simulates a misbehaving adapter, to prove trusted bounds still hold.
-    Runaway(Vec<String>),
-    /// Stream `before` chunks, then cancel `token` (simulating a user tap
+    /// Like [`FakeOutcome::Chunks`], but each chunk declares its own token
+    /// count (grouped tokens). Still well-behaved with respect to the budget.
+    Grouped(Vec<(String, u32)>),
+    /// Stream these `(chunk, declared tokens)` pairs, ignoring
+    /// `ChunkControl::Stop`, the token budget and cancellation. Simulates a
+    /// misbehaving adapter, to prove trusted bounds still hold.
+    Runaway(Vec<(String, u32)>),
+    /// Stream `before` chunks, then cancel the token (simulating a user tap
     /// mid-generation), then keep streaming the rest.
     CancelAfter {
-        /// Chunks to stream in total.
+        /// Chunks to stream in total (one token each).
         chunks: Vec<String>,
         /// Number of chunks delivered before cancellation fires.
         before: usize,
@@ -37,10 +39,17 @@ pub enum FakeOutcome {
 /// exhausted, calls fail with [`EngineError::Unavailable`]. Requests are
 /// recorded so tests can assert on prompt construction (for example that
 /// imported text is only in `data`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FakeEngine {
     script: Script<FakeOutcome>,
     seen: Mutex<Vec<GenerationRequest>>,
+    contract_version: u32,
+}
+
+impl Default for FakeEngine {
+    fn default() -> Self {
+        Self::new([])
+    }
 }
 
 impl FakeEngine {
@@ -50,6 +59,7 @@ impl FakeEngine {
         Self {
             script: Script::new(outcomes),
             seen: Mutex::new(Vec::new()),
+            contract_version: CONTRACT_VERSION,
         }
     }
 
@@ -57,6 +67,13 @@ impl FakeEngine {
     #[must_use]
     pub fn single(text: &str) -> Self {
         Self::new([FakeOutcome::Chunks(vec![text.to_owned()])])
+    }
+
+    /// Makes the fake report a different contract version (for negative tests).
+    #[must_use]
+    pub fn with_contract_version(mut self, version: u32) -> Self {
+        self.contract_version = version;
+        self
     }
 
     /// Requests received so far, in order.
@@ -80,7 +97,7 @@ impl FakeEngine {
 impl LlmEngine for FakeEngine {
     fn info(&self) -> EngineInfo {
         EngineInfo {
-            contract_version: CONTRACT_VERSION,
+            contract_version: self.contract_version,
             engine: "fake".to_owned(),
             model_id: "fake:deterministic".to_owned(),
             streaming: true,
@@ -97,43 +114,50 @@ impl LlmEngine for FakeEngine {
         let Some(outcome) = self.script.pop() else {
             return Err(EngineError::Unavailable);
         };
-        let budget = usize::try_from(request.max_output_tokens).unwrap_or(usize::MAX);
+        let budget = request.max_output_tokens;
         match outcome {
             FakeOutcome::Fail(error) => Err(error),
             FakeOutcome::Runaway(chunks) => {
-                for chunk in &chunks {
-                    let _ignored = sink.on_chunk(chunk);
+                for (chunk, tokens) in &chunks {
+                    let _ignored = sink.on_chunk(chunk, *tokens);
                 }
                 Ok(FinishReason::EndOfOutput)
             }
-            FakeOutcome::Chunks(chunks) => stream(&chunks, budget, sink, cancel, None),
+            FakeOutcome::Chunks(chunks) => {
+                let grouped: Vec<(String, u32)> = chunks.into_iter().map(|c| (c, 1)).collect();
+                stream(&grouped, budget, sink, cancel, None)
+            }
+            FakeOutcome::Grouped(chunks) => stream(&chunks, budget, sink, cancel, None),
             FakeOutcome::CancelAfter { chunks, before } => {
-                stream(&chunks, budget, sink, cancel, Some(before))
+                let grouped: Vec<(String, u32)> = chunks.into_iter().map(|c| (c, 1)).collect();
+                stream(&grouped, budget, sink, cancel, Some(before))
             }
         }
     }
 }
 
 fn stream(
-    chunks: &[String],
-    budget: usize,
+    chunks: &[(String, u32)],
+    budget: u32,
     sink: &mut dyn ChunkSink,
     cancel: &CancellationToken,
     cancel_after: Option<usize>,
 ) -> Result<FinishReason, EngineError> {
-    for (index, chunk) in chunks.iter().enumerate() {
+    let mut used: u32 = 0;
+    for (index, (chunk, tokens)) in chunks.iter().enumerate() {
         if cancel_after == Some(index) {
             cancel.cancel();
         }
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        if index >= budget {
+        if used.saturating_add(*tokens) > budget {
             return Ok(FinishReason::TokenBudgetReached);
         }
-        if sink.on_chunk(chunk) == ChunkControl::Stop {
+        if sink.on_chunk(chunk, *tokens) == ChunkControl::Stop {
             return Err(EngineError::Cancelled);
         }
+        used = used.saturating_add(*tokens);
     }
     Ok(FinishReason::EndOfOutput)
 }
