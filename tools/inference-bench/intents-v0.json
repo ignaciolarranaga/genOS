@@ -1,0 +1,16 @@
+{
+  "description": "Synthetic benchmark intents for GO-006. Prompt-iteration set only; independent of the held-out golden cases. No personal data.",
+  "version": "0.1.0",
+  "intents": [
+    {"id": "B01", "text": "A to-do list where I add tasks and check them off; show how many remain."},
+    {"id": "B02", "text": "Track expenses with categories food, transport and other, and show the total per category."},
+    {"id": "B03", "text": "A two-team basketball scoreboard with buttons for +1, +2 and +3 points per team."},
+    {"id": "B04", "text": "A personal library with title, author and a read checkbox; show how many books are unread."},
+    {"id": "B05", "text": "A workout log with exercise name, sets and reps."},
+    {"id": "B06", "text": "A notes app with a title and body for each note."},
+    {"id": "B07", "text": "A running log with distance in meters and the total distance."},
+    {"id": "B08", "text": "A shopping list with item name and quantity, where quantity must be at least 1."},
+    {"id": "B09", "text": "A habit tracker where I record each day I meditated and see the count."},
+    {"id": "B10", "text": "A counter for rounds with increment, decrement and reset that never goes below zero."}
+  ]
+}
