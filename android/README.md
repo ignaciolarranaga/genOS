@@ -52,7 +52,7 @@ Run from `android/`:
 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8  gradle/wrapper/gradle-wrapper.jar
 ```
 
-To verify locally, run `shasum -a 256 gradle/wrapper/gradle-wrapper.jar`. The wrapper then checks the downloaded distribution against `distributionSha256Sum` (`b2e94884…9f9b`, from `gradle-9.9.4-bin.zip.sha256`). CI validation with `gradle/actions/wrapper-validation` is planned in docs/CI_SECURITY.md (GO-007). Reviewers should treat any change to the wrapper jar or `gradle-wrapper.properties` as a supply-chain change.
+To verify locally, run `shasum -a 256 gradle/wrapper/gradle-wrapper.jar`. The wrapper then checks the downloaded distribution against `distributionSha256Sum` (`b2e94884…9f9b`, from `gradle-9.9.4-bin.zip.sha256`). CI re-validates the jar with `gradle/actions/wrapper-validation` against Gradle's published checksums. Reviewers should treat any change to the wrapper jar or `gradle-wrapper.properties` as a supply-chain change.
 
 ## Verification (spike evidence, 2026-12-22)
 
@@ -73,5 +73,5 @@ Host: macOS 27.3 on Apple silicon. Gradle ran on Temurin 20.0.2, and the Kotlin/
 ## Known limitations
 
 - No launcher icon yet (lint `MissingApplicationIcon`).
-- Android checks do not run in CI yet. Adding them changes CI and needs a reviewed GO-007 follow-up: wrapper validation, then `assembleDebug`, unit tests and lint on a hosted runner. Instrumentation needs an emulator runner.
+- CI (`.github/workflows/android.yml`) validates the Gradle wrapper checksum, installs JDK 17 and SDK platform 37.2, and runs `assembleDebug`, unit tests and lint on a hosted runner, read-only and without secrets or caches. Instrumentation tests are not in CI yet, because they need an emulator runner; they ran locally (see Verification).
 - The release build is unsigned and unminified. Release signing stays a human-controlled step (docs/PR_REVIEW.md).
