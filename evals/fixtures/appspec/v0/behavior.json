@@ -1,0 +1,49 @@
+{
+  "description": "Behavioral regression scenarios for valid fixtures. Executed by the interpreter tests (GO-014). manifest_checks.py validates structure and references; check_schema_fixtures.py replays them in a reference simulator that covers only this dispatch subset (not rollback, checked arithmetic or policy isolation). Dispatch semantics: a false guard on a dispatched action rejects it with no state change; inside a sequence a false guard skips that step; a sequence is one transaction.",
+  "scenarios": [
+    {
+      "id": "save-mid-game-is-rejected",
+      "fixture": "valid/table-tennis.json",
+      "reason": "Regression: an unguarded saveMatch reset an in-progress score while skipping recordMatch",
+      "dispatch": ["pointA", "pointA", "pointA", "pointB", "saveMatch"],
+      "expect": {
+        "rejected": [4],
+        "state": {"a": 3, "b": 1, "phase": "playing"},
+        "recordCount": {"match": 0}
+      }
+    },
+    {
+      "id": "save-after-win-records-and-resets",
+      "fixture": "valid/table-tennis.json",
+      "reason": "Completed game is saved once and the board resets",
+      "dispatch": ["pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "saveMatch"],
+      "expect": {
+        "rejected": [],
+        "state": {"a": 0, "b": 0, "phase": "playing"},
+        "recordCount": {"match": 1}
+      }
+    },
+    {
+      "id": "win-by-two-extends-game",
+      "fixture": "valid/table-tennis.json",
+      "reason": "At 11-10 the game continues; 12-10 wins",
+      "dispatch": ["pointB", "pointB", "pointB", "pointB", "pointB", "pointB", "pointB", "pointB", "pointB", "pointB", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA"],
+      "expect": {
+        "rejected": [],
+        "state": {"a": 12, "b": 10, "phase": "wonA"},
+        "recordCount": {"match": 0}
+      }
+    },
+    {
+      "id": "points-after-win-are-rejected",
+      "fixture": "valid/table-tennis.json",
+      "reason": "No points can be added once the game is won",
+      "dispatch": ["pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointA", "pointB"],
+      "expect": {
+        "rejected": [11],
+        "state": {"a": 11, "b": 0, "phase": "wonA"},
+        "recordCount": {"match": 0}
+      }
+    }
+  ]
+}
