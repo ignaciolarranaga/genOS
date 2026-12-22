@@ -65,6 +65,8 @@ Contributor agents must not change these settings (AGENTS.md). Re-check them via
 
 ## Residual risks
 
+- The workflow policy check is line-based. A value written on the line after its key is not detected: for example `contents:` followed by `write` on the next line, or `uses:` followed by the ref on the next line. The same goes for exotic YAML such as anchors and multi-document files. Treat the check as a guard against common mistakes, not as a parser.
+
 - Static checks cannot detect malicious logic in an otherwise policy-compliant diff. Human review remains mandatory for CI, scripts, manifests and lockfiles.
 - The policy check runs from the PR head, so a malicious PR can modify it. Branch protection plus human review of `.github/**` is the real control, and is not configured yet (see table).
 - GitHub-hosted runners have outbound network access. A PR's build or test code can reach the internet during CI. No secrets are present, so the impact is limited to compute abuse and leaking repository-public data.
