@@ -21,8 +21,11 @@ GO-006 findings with llama.cpp build 8680 (see docs/research/GO-006-local-infere
    keywords are combined. Anything else (an
    unsatisfiable or non-mergeable conflict) is rejected.
 
-Equivalence: stages 1 and 3 preserve the set of accepted documents; stage 2
-only narrows it. Only the keywords listed below are supported. Any other
+Equivalence (design intent, not a proof): for schemas using only the keywords
+below, stages 1 and 3 are meant to preserve the set of accepted documents and
+stage 2 only narrows it. This is checked by differential tests against
+`jsonschema` on synthetic documents (test_bench.DifferentialProfileTest).
+Only the keywords listed below are supported. Any other
 keyword, or a keyword in an unexpected position, raises `Unsupported` instead
 of being passed through. The profile is only a decoding aid. Every output must
 still be validated against the full schema, the compiler and policy. Standard

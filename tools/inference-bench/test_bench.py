@@ -55,6 +55,57 @@ class ParseTimingsTest(unittest.TestCase):
         self.assertNotIn("tokens_per_s", t)
 
 
+class TimingConsistencyTest(unittest.TestCase):
+    RESULTS = HERE.parents[1] / "docs" / "research" / "go-006-results"
+
+    def test_rules(self):
+        ok = {"wall_s": 2.7, "prompt_ms": 95.0, "eval_ms": 1590.0, "total_ms": 1790.0}
+        self.assertTrue(bench.timings_consistent(ok))
+        self.assertFalse(bench.timings_consistent({**ok, "eval_ms": 704418.36}))
+        self.assertFalse(bench.timings_consistent({**ok, "prompt_ms": 231493.79}))
+        self.assertFalse(bench.timings_consistent({**ok, "total_ms": 500.0}))
+        self.assertTrue(bench.timings_consistent({"wall_s": 2.0, "prompt_ms": 0.0, "eval_ms": 2040.0}))  # tolerance
+        self.assertIsNone(bench.timings_consistent({"wall_s": 0.6}))
+
+    def test_eval_regex_never_reads_the_prompt_line(self):
+        stderr = ("eval time =  1000.00 ms /   10 runs\n"
+                  "prompt eval time =  50.00 ms /   600 tokens\n"
+                  "total time =  1100.00 ms /   610 tokens\n")
+        t = bench.parse_timings(stderr)
+        self.assertEqual((t["eval_ms"], t["prompt_ms"], t["total_ms"]), (1000.0, 50.0, 1100.0))
+        only_prompt = bench.parse_timings("prompt eval time =  50.00 ms /   600 tokens\n")
+        self.assertNotIn("eval_ms", only_prompt)
+
+    def test_inconsistent_run_gets_no_throughput(self):
+        args = type("A", (), {"grammar_schema": None, "n_predict": 1500, "sandbox_no_network": False})()
+        result = bench.RunResult(0, False, b'{"a": 1}',
+                                 b"eval time = 704418.36 ms / 345 runs\nprompt eval time = 92.59 ms / 615 tokens\n",
+                                 wall_s=2.67)
+        record, _ = bench.evaluate(result, args, None, {}, "B07")
+        self.assertFalse(record["timings_consistent"])
+        self.assertNotIn("tokens_per_s", record)
+        self.assertEqual(record["eval_ms"], 704418.36)  # raw value kept for audit
+
+    def test_committed_records_regression(self):
+        """The anomalies found in review are detected, and only they are excluded."""
+        records = {}
+        for path in sorted(self.RESULTS.glob("*.jsonl")):
+            for line in path.read_text().splitlines():
+                r = json.loads(line)
+                records[(path.stem, r["intent"])] = r
+        flagged = {key for key, r in records.items() if bench.timings_consistent(r) is False}
+        self.assertIn(("q05-gramnorm", "B07"), flagged)
+        self.assertIn(("q15-gramnorm", "B05"), flagged)
+        self.assertEqual(len(flagged), 6)
+        for key, r in records.items():
+            if key not in flagged and "eval_ms" in r:
+                self.assertLessEqual(r.get("prompt_ms", 0) + r["eval_ms"],
+                                     r["wall_s"] * 1000 + bench.TIMING_TOLERANCE_MS, key)
+        s = summarize.summarize([r for (f, _), r in records.items() if f == "q05-gramnorm"])
+        self.assertEqual(s["timing_excluded"], 1)
+        self.assertGreater(s["tok_s_median"], 100)  # the 0.5 tok/s artifact is gone
+
+
 class ExtractJsonTest(unittest.TestCase):
     def test_strict_json_accepted(self):
         self.assertEqual(bench.extract_json('  {"a": 1}\n'), ({"a": 1}, True))
@@ -76,6 +127,12 @@ class ExtractJsonTest(unittest.TestCase):
     def test_duplicate_keys_rejected_at_any_depth(self):
         for text in ('{"a": 1, "a": 2}', '{"x": {"id": "p", "id": "q"}}', '[{"k": 1, "k": 1}]'):
             with self.subTest(text=text):
+                self.assertEqual(bench.extract_json(text), (None, False))
+
+    def test_more_malformed_outputs_rejected(self):
+        for text in ('\ufeff{"a": 1}', '{"a": 1} trailing', '{"a": 1}}', "", "   ", "[end of text]",
+                     "[" * 100000 + "]" * 100000, '{"a": 1,}', "{'a': 1}", '{"a": 01}'):
+            with self.subTest(text=text[:20]):
                 self.assertEqual(bench.extract_json(text), (None, False))
 
     def test_two_values_rejected(self):
@@ -230,6 +287,113 @@ class GenerationProfileTest(unittest.TestCase):
             self.assertFalse(dst.exists())
 
 
+try:
+    from jsonschema import Draft202012Validator
+except ImportError:  # optional: run with a venv that has jsonschema to enable
+    Draft202012Validator = None
+
+# A synthetic schema using every construct the transform rewrites, shaped like AppSpec.
+DIFF_SCHEMA = {
+    "$defs": {
+        "id": {"type": "string", "pattern": "^[a-z][a-zA-Z0-9]*$", "maxLength": 40},
+        "action": {
+            "type": "object",
+            "required": ["id", "op"],
+            "properties": {"id": {"$ref": "#/$defs/id"}, "op": {"enum": ["create", "delete", "set"]},
+                           "kind": {"enum": ["a", "b", "c"]}},
+            "oneOf": [
+                {"required": ["entity"], "additionalProperties": False,
+                 "properties": {"id": True, "op": {"const": "create"}, "entity": {"$ref": "#/$defs/id"},
+                                "kind": {"enum": ["b", "c", "z"]}}},
+                {"required": ["confirm"], "additionalProperties": False,
+                 "properties": {"id": True, "op": {"const": "delete"}, "confirm": {"const": True}}},
+                {"required": ["value"], "additionalProperties": False,
+                 "properties": {"id": True, "op": {"const": "set"}, "value": {"type": "integer", "maximum": 9}}},
+            ],
+        },
+    },
+    "type": "object",
+    "required": ["actions"],
+    "additionalProperties": False,
+    "properties": {
+        "actions": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/action"}},
+        "tags": {"type": "array", "uniqueItems": True, "maxItems": 5, "items": {"type": "string", "maxLength": 4096}},
+        "extra": True,
+    },
+}
+
+
+def diff_instances():
+    """Valid and invalid documents, including the edge cases the review asked about."""
+    ok_actions = [
+        {"id": "add", "op": "create", "entity": "item"},
+        {"id": "add", "op": "create", "entity": "item", "kind": "b"},
+        {"id": "rm", "op": "delete", "confirm": True},
+        {"id": "s", "op": "set", "value": 3},
+    ]
+    bad_actions = [
+        {"op": "create", "entity": "item"},                          # parent required id
+        {"id": "add", "entity": "item"},                             # parent required op
+        {"id": "Add", "op": "create", "entity": "item"},             # parent id pattern
+        {"id": "add", "op": "create", "entity": "item", "kind": "a"},  # in parent enum only
+        {"id": "add", "op": "create", "entity": "item", "kind": "z"},  # in branch enum only
+        {"id": "rm", "op": "delete", "confirm": 1},                  # const true is not 1
+        {"id": "rm", "op": "delete", "confirm": {}},                 # const true is not {}
+        {"id": "rm", "op": "delete"},
+        {"id": "s", "op": "create", "value": 3},
+        {"id": "s", "op": "set", "value": 10},
+        {"id": "s", "op": "set", "value": 3, "entity": "x"},
+        {"id": "add", "op": "remove", "entity": "item"},
+    ]
+    docs = [{"actions": [a]} for a in ok_actions + bad_actions]
+    docs += [
+        {"actions": []},
+        {"actions": [], "tags": ["x", "x"]},          # uniqueItems true must survive
+        {"actions": [], "tags": ["x", "y"]},
+        {"actions": [], "extra": {"anything": [1]}},  # true subschema
+        {"actions": [], "unknown": 1},
+        {"actions": [ok_actions[0]] * 9},             # beyond the 8-item cap
+        {"actions": [], "tags": ["x" * 61]},          # beyond the 60-char cap
+        {},
+    ]
+    return docs
+
+
+@unittest.skipUnless(Draft202012Validator, "jsonschema not installed")
+class DifferentialProfileTest(unittest.TestCase):
+    """Compare acceptance of the full schema and each profile stage on the same documents."""
+
+    def accepts(self, schema, doc):
+        return Draft202012Validator(schema).is_valid(doc)
+
+    def test_true_and_oneof_stages_preserve_acceptance(self):
+        normalized = mgs.normalize(DIFF_SCHEMA)
+        pushed = mgs.push_into_one_of(normalized)
+        for doc in diff_instances():
+            with self.subTest(doc=doc):
+                expected = self.accepts(DIFF_SCHEMA, doc)
+                self.assertEqual(self.accepts(normalized, doc), expected)
+                self.assertEqual(self.accepts(pushed, doc), expected)
+
+    def test_caps_only_narrow(self):
+        profile = mgs.make_profile(DIFF_SCHEMA)
+        narrowed = 0
+        for doc in diff_instances():
+            with self.subTest(doc=doc):
+                if self.accepts(profile, doc):
+                    self.assertTrue(self.accepts(DIFF_SCHEMA, doc))
+                elif self.accepts(DIFF_SCHEMA, doc):
+                    narrowed += 1
+        self.assertEqual(narrowed, 2)  # exactly the 9-action and 61-char documents
+
+    def test_old_transform_bug_is_caught(self):
+        # Regression: rewriting `"const": true` to `{}` changes acceptance.
+        broken = json.loads(json.dumps(DIFF_SCHEMA))
+        broken["$defs"]["action"]["oneOf"][1]["properties"]["confirm"] = {"const": {}}
+        doc = {"actions": [{"id": "rm", "op": "delete", "confirm": True}]}
+        self.assertNotEqual(self.accepts(broken, doc), self.accepts(DIFF_SCHEMA, doc))
+
+
 FAKE_ENGINE = textwrap.dedent("""\
     import os, subprocess, sys, time
     mode = __MODE__
@@ -254,6 +418,8 @@ FAKE_ENGINE = textwrap.dedent("""\
         while True:
             sys.stdout.write("x" * 65536)
             sys.stdout.flush()
+    elif mode == "badutf8":
+        sys.stdout.buffer.write(b'{"a": "\\xff"}')
     elif mode == "orphan":
         # A grandchild that inherits stdout and outlives the engine.
         subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
@@ -317,6 +483,7 @@ class ClassifyTest(unittest.TestCase):
     def test_status_precedence(self):
         ok_timings = {"grammar_failed": False, "eval_tokens": 10}
         cases = [
+            (self.result(spawn_failed=True, exit_code=None), True, False, ok_timings, "spawn_failed"),
             (self.result(timed_out=True, exit_code=None), True, True, ok_timings, "timeout"),
             (self.result(overflow={"stdout"}), True, True, ok_timings, "output_overflow"),
             (self.result(exit_code=1), True, False, ok_timings, "nonzero_exit"),
@@ -361,6 +528,7 @@ class HarnessEndToEndTest(FakeEngineMixin, unittest.TestCase):
             "length": ("length_limit", False),
             "sleep": ("timeout", False),
             "flood": ("output_overflow", False),
+            "badutf8": ("invalid_json", False),
         }
         for mode, (status, constrained_ok) in expectations.items():
             with self.subTest(mode=mode):
@@ -388,6 +556,24 @@ class HarnessEndToEndTest(FakeEngineMixin, unittest.TestCase):
         self.assertTrue(seen)
         self.assertFalse(any(pathlib.Path(p).exists() for p in seen))
         self.assertEqual(sorted(p.name for p in self.tmp.glob("*.output.txt")), [])
+
+    def test_missing_engine_is_classified_and_cleaned_up(self):
+        model = self.tmp / "model.gguf"
+        model.write_bytes(b"x")
+        schema = self.tmp / "schema.json"
+        schema.write_text('{"type": "object"}')
+        out = self.tmp / "o.jsonl"
+        before = set(pathlib.Path(tempfile.gettempdir()).glob("genos-bench-*"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = bench.main(["bench", "--llama-bin", str(self.tmp / "no-such-engine"), "--model", str(model),
+                             "--model-sha256", bench.sha256(model), "--full-schema", str(schema),
+                             "--grammar-schema", str(schema), "--no-time-wrapper", "--limit", "2",
+                             "--out", str(out)])
+        self.assertEqual(rc, 0)
+        records = [json.loads(line) for line in out.read_text().splitlines()]
+        self.assertEqual([r["status"] for r in records], ["spawn_failed", "spawn_failed"])
+        self.assertFalse(any(r["constrained_ok"] for r in records))
+        self.assertEqual(set(pathlib.Path(tempfile.gettempdir()).glob("genos-bench-*")), before)
 
     def test_checksum_mismatch_runs_nothing(self):
         model = self.tmp / "model.gguf"

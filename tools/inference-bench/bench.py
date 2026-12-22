@@ -6,6 +6,7 @@ run `status`, whether the output parses as strict JSON and validates against
 the AppSpec schema, plus wall time, peak RSS and llama.cpp's token timings.
 
 Run status (exactly one per request; see `classify`):
+    spawn_failed     the engine binary could not be started
     timeout          the process exceeded --timeout and was killed
     output_overflow  stdout or stderr exceeded the capture bound; process killed
     nonzero_exit     the process exited non-zero (for example grammar conversion failed)
@@ -14,10 +15,17 @@ Run status (exactly one per request; see `classify`):
                      exits 0, so this is a failed constrained run, not a success
     length_limit     generation stopped at --n-predict (output may be truncated)
     invalid_json     exited 0 but the output is not exactly one strict JSON value
+                     (including output that is not valid UTF-8)
     ok               exited 0, no diagnostic, strict JSON output
 
 `constrained_ok` is true only for `ok` runs that requested a grammar.
 `schema_valid` is reported separately and only for parsed output.
+
+Engine timings come from llama.cpp's own perf lines and are cross-checked by
+`timings_consistent`. Prompt plus decode time must fit within the harness's
+wall time and the engine's reported total, plus a small tolerance. Inconsistent
+records keep their raw numbers but get `timings_consistent: false` and no
+`tokens_per_s`, so they never count toward throughput.
 
 Standard library only. Schema validation uses the third-party `jsonschema`
 package *if importable* (run with a throwaway venv's python); otherwise
@@ -86,16 +94,39 @@ def parse_timings(stderr: str) -> dict:
     m = re.search(r"prompt eval time =\s*([\d.]+) ms /\s*(\d+) tokens", stderr)
     if m:
         out["prompt_ms"], out["prompt_tokens"] = float(m.group(1)), int(m.group(2))
-    m = re.search(r"\beval time =\s*([\d.]+) ms /\s*(\d+) runs", stderr)
+    m = re.search(r"(?<!prompt )\beval time =\s*([\d.]+) ms /\s*(\d+) runs", stderr)
     if m:
         out["eval_ms"], out["eval_tokens"] = float(m.group(1)), int(m.group(2))
         if out["eval_ms"] > 0:
             out["tokens_per_s"] = round(out["eval_tokens"] / (out["eval_ms"] / 1000), 1)
+    m = re.search(r"total time =\s*([\d.]+) ms", stderr)
+    if m:
+        out["total_ms"] = float(m.group(1))
     m = re.search(r"(\d+)\s+maximum resident set size", stderr)
     if m:
         out["peak_rss_mib"] = round(int(m.group(1)) / (1024 * 1024), 1)
     out["grammar_failed"] = any(d in stderr for d in GRAMMAR_DIAGNOSTICS)
     return out
+
+
+TIMING_TOLERANCE_MS = 50.0
+
+
+def timings_consistent(record: dict) -> bool | None:
+    """False if the engine's timings are physically impossible for this run.
+
+    Prompt + decode time must not exceed the harness's wall time, nor the
+    engine's own reported total, beyond TIMING_TOLERANCE_MS. Returns None if
+    the record has no engine timings to check.
+    """
+    if "eval_ms" not in record and "prompt_ms" not in record:
+        return None
+    engine_ms = record.get("prompt_ms", 0.0) + record.get("eval_ms", 0.0)
+    if engine_ms > record["wall_s"] * 1000 + TIMING_TOLERANCE_MS:
+        return False
+    if "total_ms" in record and engine_ms > record["total_ms"] + TIMING_TOLERANCE_MS:
+        return False
+    return True
 
 
 class _StrictJSONError(ValueError):
@@ -148,6 +179,7 @@ class RunResult:
     stderr: bytes
     overflow: set[str] = field(default_factory=set)
     wall_s: float = 0.0
+    spawn_failed: bool = False
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -165,9 +197,13 @@ def run_bounded(cmd: list[str], timeout: float, max_bytes: int = MAX_OUTPUT_BYTE
     engine process outlives the call.
     """
     started = time.monotonic()
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
+        )
+    except OSError as exc:  # missing or non-executable engine binary
+        return RunResult(None, False, b"", str(exc).encode(), spawn_failed=True,
+                         wall_s=round(time.monotonic() - started, 2))
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     overflow: set[str] = set()
 
@@ -219,6 +255,8 @@ def run_bounded(cmd: list[str], timeout: float, max_bytes: int = MAX_OUTPUT_BYTE
 
 def classify(result: RunResult, constrained: bool, parsed: bool, timings: dict, n_predict: int) -> str:
     """Single explicit status for a run. Order matters: earlier failures dominate."""
+    if result.spawn_failed:
+        return "spawn_failed"
     if result.timed_out:
         return "timeout"
     if result.overflow:
@@ -249,10 +287,13 @@ def build_command(args, prompt_file: pathlib.Path) -> list[str]:
 
 
 def evaluate(result: RunResult, args, validator, hashes: dict, intent_id: str) -> tuple[dict, str]:
-    stdout = result.stdout.decode("utf-8", errors="replace")
     stderr = result.stderr.decode("utf-8", errors="replace")
-    text = stdout.replace("[end of text]", "")
-    spec, parsed = extract_json(text)
+    try:
+        text = result.stdout.decode("utf-8").replace("[end of text]", "")
+        spec, parsed = extract_json(text)
+    except UnicodeDecodeError:  # never repair model output into something parseable
+        text = result.stdout.decode("utf-8", errors="replace").replace("[end of text]", "")
+        spec, parsed = None, False
     timings = parse_timings(stderr)
     constrained = bool(args.grammar_schema)
     status = classify(result, constrained, parsed, timings, args.n_predict)
@@ -283,6 +324,11 @@ def evaluate(result: RunResult, args, validator, hashes: dict, intent_id: str) -
         "first_schema_error": first_error,
         **timings,
     }
+    consistent = timings_consistent(record)
+    if consistent is not None:
+        record["timings_consistent"] = consistent
+        if not consistent:
+            record.pop("tokens_per_s", None)
     return record, text
 
 
