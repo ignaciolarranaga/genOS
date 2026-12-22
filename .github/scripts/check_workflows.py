@@ -81,10 +81,15 @@ def parse_scalar(text: str, line: int):
     text = text.strip()
     if text == "":
         raise Unsupported(line, "empty value")
+    if not text.isascii():
+        raise Unsupported(line, "non-ASCII characters are only allowed inside block scalars")
     if text[0] == '"':
-        if len(text) < 2 or not text.endswith('"') or '"' in text[1:-1].replace('\\"', ""):
+        inner = text[1:-1]
+        if len(text) < 2 or not text.endswith('"') or '"' in inner:
             raise Unsupported(line, "malformed double-quoted scalar")
-        return Scalar(text[1:-1].replace('\\"', '"').replace("\\\\", "\\"), line)
+        if "\\" in inner:
+            raise Unsupported(line, "escape sequences in double-quoted scalars are not supported (ambiguous encoding)")
+        return Scalar(inner, line)
     if text[0] == "'":
         inner = text[1:-1]
         if len(text) < 2 or not text.endswith("'") or "'" in inner.replace("''", ""):
@@ -216,8 +221,8 @@ class Parser:
                 key = key[1:-1]
             if key == "<<":
                 raise Unsupported(number, "merge keys are not supported")
-            if key in result:
-                raise Unsupported(number, f"duplicate key {key!r}")
+            if key in result or key.lower() in {k.lower() for k in result}:
+                raise Unsupported(number, f"duplicate key {key!r} (keys must be unique, case-insensitively)")
             self.pos += 1
             rest = block_rest if block_rest is not None else match.group("rest")
             result[Scalar(key, number)] = self.value_after_key(number, indent, rest, indent + 1)
@@ -281,12 +286,20 @@ ALLOWED_EVENTS = {"pull_request", "push", "workflow_dispatch", "schedule", "merg
 FORBIDDEN_EVENTS = {"pull_request_target", "workflow_run"}
 JOB_KEYS = {
     "name", "runs-on", "timeout-minutes", "permissions", "steps", "needs", "if", "env",
-    "defaults", "strategy", "continue-on-error", "concurrency", "outputs",
+    "defaults", "strategy", "concurrency", "outputs",
 }
 STEP_KEYS = {
     "name", "id", "if", "uses", "with", "run", "shell", "env", "working-directory",
-    "continue-on-error", "timeout-minutes",
+    "timeout-minutes",
 }
+# `continue-on-error` is deliberately absent from JOB_KEYS/STEP_KEYS: it can make a
+# failing required check look green. Conditions and shells are allowlisted for
+# the same reason; extending these sets is a human-reviewed policy change.
+ALLOWED_CONDITIONS = {
+    "${{ hashFiles('Cargo.toml') != '' }}",
+    "${{ hashFiles('Cargo.toml') == '' }}",
+}
+ALLOWED_SHELLS = {"bash", "sh"}
 PERMISSION_VALUES = {"read", "none"}
 UNTRUSTED_CONTEXT = re.compile(
     r"github\s*\.\s*(?:head_ref|event\s*\.\s*(?:pull_request\s*\.\s*(?:title|body|head\s*\.\s*(?:ref|label))"
@@ -362,6 +375,20 @@ def check_step(where: str, step, errors: list[str]) -> None:
             errors.append(f"{where}: 'run' must be a scalar")
         elif UNTRUSTED_CONTEXT.search(run):
             errors.append(f"{where}:{run.line}: untrusted github context interpolated into run script; pass it via env")
+        elif "${{" in run:
+            errors.append(f"{where}:{run.line}: expressions are not allowed in run scripts; pass values via env")
+    check_masking(where, step, errors)
+    shell = step.get("shell")
+    if shell is not None and not (isinstance(shell, Scalar) and shell in ALLOWED_SHELLS):
+        errors.append(f"{where}: shell {shell!r} is not allowed (only {sorted(ALLOWED_SHELLS)}; custom shell "
+                      "templates can swallow failures)")
+
+
+def check_masking(where: str, node: dict, errors: list[str]) -> None:
+    condition = node.get("if")
+    if condition is not None and not (isinstance(condition, Scalar) and condition in ALLOWED_CONDITIONS):
+        errors.append(f"{where}: condition {condition!r} is not in the reviewed allowlist "
+                      "(conditions can skip required checks)")
 
 
 def check_job(name: str, job_id: Scalar, job, errors: list[str]) -> None:
@@ -383,6 +410,7 @@ def check_job(name: str, job_id: Scalar, job, errors: list[str]) -> None:
                 errors.append(f"{where}:{label.line}: self-hosted runners are forbidden for this repository's PR workflows")
             elif not HOSTED_RUNNER.match(label):
                 errors.append(f"{where}:{label.line}: runner label '{label}' is not an allowed GitHub-hosted label")
+    check_masking(where, job, errors)
     timeout = job.get("timeout-minutes")
     if not (isinstance(timeout, Scalar) and timeout.isdigit() and 1 <= int(timeout) <= 360):
         errors.append(f"{where}: every job must set a job-level 'timeout-minutes' (1-360)")

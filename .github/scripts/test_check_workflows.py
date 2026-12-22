@@ -143,7 +143,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assert_rejected(GOOD.replace('echo "hello"', 'echo "${{ toJSON(secrets) }}"'), "secrets")
 
     def test_github_token_alone_allowed(self):
-        self.assertEqual(errors_for(GOOD.replace('echo "hello"', 'echo "${{ secrets.GITHUB_TOKEN }}" > /dev/null')), [])
+        text = GOOD.replace("        run: |\n", "        env:\n          TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n")
+        self.assertEqual(errors_for(text), [])
 
     # --- Structural / fail-closed cases (review: bind checks to jobs/steps,
     # reject unsupported YAML instead of guessing) ---
@@ -231,6 +232,74 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_secrets_key_anywhere_rejected(self):
         self.assert_rejected(GOOD.replace("        with:\n", "        with:\n          token: ${{ secrets.PAT }}\n"), "secrets")
+
+    # --- Review round 3: ambiguous encodings, expressions, masking settings ---
+    def test_escape_sequence_in_double_quotes_rejected(self):
+        # "\u0073ecrets" would decode to "secrets" in a YAML loader.
+        self.assert_rejected(GOOD.replace("        with:\n", '        with:\n          token: "${{ \\u0073ecrets.PAT }}"\n'), "escape sequences")
+
+    def test_escaped_write_permission_rejected(self):
+        self.assert_rejected(GOOD.replace("contents: read", 'contents: "\\x77rite"'), "escape sequences")
+
+    def test_non_ascii_scalar_rejected(self):
+        self.assert_rejected(GOOD.replace("contents: read", "contents: re\u0430d"), "non-ASCII")
+
+    def test_case_colliding_keys_rejected(self):
+        text = GOOD.replace("          persist-credentials: false\n", "          persist-credentials: false\n          PERSIST-CREDENTIALS: true\n")
+        self.assert_rejected(text, "case-insensitively")
+
+    def test_case_variant_top_level_key_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read\n", "Permissions:\n  contents: read\n"), "top-level key")
+
+    def test_any_expression_in_run_rejected(self):
+        self.assert_rejected(GOOD.replace('echo "hello"', 'echo "${{ toJSON(github) }}"'), "expressions are not allowed in run")
+        self.assert_rejected(GOOD.replace('echo "hello"', 'echo "${{ inputs.name }}"'), "expressions are not allowed in run")
+
+    def test_untrusted_context_in_env_allowed_but_not_in_run(self):
+        ok = GOOD.replace("        run: |\n", "        env:\n          T: ${{ github.event.pull_request.title }}\n        run: |\n")
+        self.assertEqual(errors_for(ok), [])
+
+    def test_step_continue_on_error_rejected(self):
+        self.assert_rejected(GOOD.replace("        run: |\n", "        continue-on-error: true\n        run: |\n"), "step key 'continue-on-error'")
+
+    def test_job_continue_on_error_rejected(self):
+        self.assert_rejected(GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    continue-on-error: true\n"), "key 'continue-on-error'")
+
+    def test_step_if_false_rejected(self):
+        self.assert_rejected(GOOD.replace("      - name: Test\n", "      - name: Test\n        if: false\n"), "condition")
+
+    def test_job_if_rejected(self):
+        self.assert_rejected(GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    if: ${{ always() }}\n"), "condition")
+
+    def test_allowlisted_condition_accepted(self):
+        text = GOOD.replace("      - name: Test\n", "      - name: Test\n        if: ${{ hashFiles('Cargo.toml') != '' }}\n")
+        self.assertEqual(errors_for(text), [])
+
+    def test_custom_shell_template_rejected(self):
+        self.assert_rejected(GOOD.replace("        run: |\n", "        shell: bash {0} || true\n        run: |\n"), "shell")
+
+    def test_python_shell_rejected(self):
+        self.assert_rejected(GOOD.replace("        run: |\n", "        shell: python\n        run: |\n"), "shell")
+
+    # Normalized-scalar differential cases: these encodings mean the same value
+    # to a YAML loader and must get the same verdict.
+    def test_quoted_and_plain_false_are_equivalent(self):
+        for form in ("false", "'false'", '"false"'):
+            with self.subTest(form=form):
+                self.assertEqual(errors_for(GOOD.replace("persist-credentials: false", f"persist-credentials: {form}")), [])
+
+    def test_yaml11_boolean_spellings_rejected(self):
+        for form in ("no", "False", "off", "FALSE"):
+            with self.subTest(form=form):
+                self.assert_rejected(GOOD.replace("persist-credentials: false", f"persist-credentials: {form}"), "persist-credentials")
+
+    def test_quoted_and_plain_permission_values_are_equivalent(self):
+        for form in ("read", "'read'", '"read"'):
+            with self.subTest(form=form):
+                self.assertEqual(errors_for(GOOD.replace("contents: read", f"contents: {form}")), [])
+        for form in ("write", "'write'", '"write"'):
+            with self.subTest(form=form):
+                self.assert_rejected(GOOD.replace("contents: read", f"contents: {form}"), "write permission")
 
     def test_local_action_allowed(self):
         text = GOOD.replace(f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n",
