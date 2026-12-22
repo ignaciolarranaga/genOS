@@ -41,7 +41,7 @@ Wall time is end-to-end per request, including model load. With n = 10, p95 is e
 | 1.5B, unconstrained, network denied | 3 | 0/3 | 0/3 | 4.23 | 6.23 | 145 | 423 | 2069 |
 | **1.5B, generation profile, network denied** | 3 | 3/3 | **3/3** | 3.70 | 5.71 | 153 | 331 | 2094 |
 
-Raw per-request metrics (no model output, no prompts) are in [`go-006-results/`](go-006-results/). There were 0 timeouts and 0 non-zero exits across all 76 requests.
+Raw per-request metrics (no model output, no prompts) are in [`go-006-results/`](go-006-results/). There were 0 timeouts and 0 non-zero exits across all 66 requests.
 
 **Beyond schema validity** (heuristic, not the compiler): among the 10 schema-valid outputs from each model, every reference resolved in **10/10 for the 1.5B** model (entities, fields, actions, screens, states). For the 0.5B model only 4/10 resolved; the rest pointed lists or `values` at fields their entity did not define. No output requested a capability beyond `storage:self`/`ui`. Behavioral correctness was **not** evaluated. That requires the golden dataset (GO-005) and the replay runner (GO-025).
 
