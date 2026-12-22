@@ -106,6 +106,8 @@ venv/bin/python -I -B tools/inference-bench/bench.py \
   --out /tmp/q15.jsonl [--sandbox-no-network]
 ```
 
+The harness's pure functions (profile transform, timing parsing, strict JSON extraction, prompt layout, checksum) have stdlib unit tests that need no model: `python3 -I -B -m unittest discover -s tools/inference-bench -p 'test_*.py'`. Wiring them into CI is left to a separately reviewed workflow change.
+
 `schemas/appspec-v0.schema.json` arrives with GO-002 (#11). Until it merges, take it from that PR.
 
 ## Limitations
