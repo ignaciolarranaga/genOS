@@ -377,11 +377,57 @@ def check_step(where: str, step, errors: list[str]) -> None:
             errors.append(f"{where}:{run.line}: untrusted github context interpolated into run script; pass it via env")
         elif "${{" in run:
             errors.append(f"{where}:{run.line}: expressions are not allowed in run scripts; pass values via env")
+        if isinstance(run, Scalar) and RUNTIME_ENV_FILES.search(run):
+            errors.append(f"{where}:{run.line}: writing GITHUB_ENV/GITHUB_PATH changes inherited env for later steps "
+                          "and is not allowed")
+    check_env(where, step.get("env"), errors)
     check_masking(where, step, errors)
     shell = step.get("shell")
     if shell is not None and not (isinstance(shell, Scalar) and shell in ALLOWED_SHELLS):
         errors.append(f"{where}: shell {shell!r} is not allowed (only {sorted(ALLOWED_SHELLS)}; custom shell "
                       "templates can swallow failures)")
+
+
+# Environment variables that change shell or loader behavior for every later
+# command (inherited from workflow/job/step env), e.g. BASH_ENV runs a file
+# before each bash step and could disable `set -e`. Matched case-insensitively.
+SHELL_BEHAVIOR_ENV = {
+    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND", "PS4", "IFS", "CDPATH",
+    "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH", "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "PERL5OPT", "RUBYOPT",
+}
+# Writing these files from a run script changes env/PATH for later steps.
+RUNTIME_ENV_FILES = re.compile(r"GITHUB_ENV|GITHUB_PATH", re.IGNORECASE)
+SECRETS_REF = re.compile(r"\bsecrets\b", re.IGNORECASE)
+GITHUB_TOKEN_REF = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
+
+
+def check_env(where: str, env, errors: list[str]) -> None:
+    if env is None:
+        return
+    if not isinstance(env, dict):
+        errors.append(f"{where}: env must be a mapping")
+        return
+    for key in env:
+        if key.upper() in SHELL_BEHAVIOR_ENV:
+            errors.append(f"{where}:{key.line}: env '{key}' changes shell/loader behavior for later commands "
+                          "and is not allowed")
+
+
+def check_defaults(where: str, defaults, errors: list[str]) -> None:
+    """Workflow- and job-level `defaults` are inherited by every step."""
+    if defaults is None:
+        return
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    if not isinstance(defaults, dict) or set(defaults) != {"run"} or not isinstance(run, dict):
+        errors.append(f"{where}: defaults may only contain 'run' with 'shell'/'working-directory'")
+        return
+    for key in run:
+        if key not in {"shell", "working-directory"}:
+            errors.append(f"{where}:{key.line}: defaults.run key '{key}' is not allowed")
+    shell = run.get("shell")
+    if shell is not None and not (isinstance(shell, Scalar) and shell in ALLOWED_SHELLS):
+        errors.append(f"{where}: inherited default shell {shell!r} is not allowed (only {sorted(ALLOWED_SHELLS)})")
 
 
 def check_masking(where: str, node: dict, errors: list[str]) -> None:
@@ -414,6 +460,8 @@ def check_job(name: str, job_id: Scalar, job, errors: list[str]) -> None:
     timeout = job.get("timeout-minutes")
     if not (isinstance(timeout, Scalar) and timeout.isdigit() and 1 <= int(timeout) <= 360):
         errors.append(f"{where}: every job must set a job-level 'timeout-minutes' (1-360)")
+    check_env(where, job.get("env"), errors)
+    check_defaults(where, job.get("defaults"), errors)
     if "permissions" in job:
         check_permissions(where, job["permissions"], errors)
     steps = job.get("steps")
@@ -448,6 +496,9 @@ def check_text(name: str, text: str) -> list[str]:
     else:
         check_permissions(f"{name}: top-level", root["permissions"], errors)
 
+    check_env(f"{name}: top-level", root.get("env"), errors)
+    check_defaults(f"{name}: top-level", root.get("defaults"), errors)
+
     jobs = root.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         errors.append(f"{name}: 'jobs' must be a non-empty mapping")
@@ -456,7 +507,8 @@ def check_text(name: str, text: str) -> list[str]:
             check_job(name, job_id, job, errors)
 
     for scalar in walk_scalars(root):
-        if re.search(r"\bsecrets\b", scalar.replace("secrets.GITHUB_TOKEN", "")):
+        # GitHub context names are case-insensitive and allow whitespace around '.'.
+        if SECRETS_REF.search(GITHUB_TOKEN_REF.sub("", scalar)):
             errors.append(f"{name}:{scalar.line}: repository secrets must not be referenced by PR workflows")
     return errors
 

@@ -301,6 +301,65 @@ class WorkflowPolicyTest(unittest.TestCase):
             with self.subTest(form=form):
                 self.assert_rejected(GOOD.replace("contents: read", f"contents: {form}"), "write permission")
 
+    # --- Review round 4: effective (inherited) settings and context normalization ---
+    def test_workflow_default_shell_template_rejected(self):
+        text = GOOD.replace("jobs:\n", "defaults:\n  run:\n    shell: bash {0} || true\njobs:\n")
+        self.assert_rejected(text, "inherited default shell")
+
+    def test_job_default_shell_template_rejected(self):
+        text = GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    defaults:\n      run:\n        shell: pwsh\n")
+        self.assert_rejected(text, "inherited default shell")
+
+    def test_default_working_directory_allowed(self):
+        text = GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    defaults:\n      run:\n        working-directory: android\n")
+        self.assertEqual(errors_for(text), [])
+
+    def test_unknown_defaults_key_rejected(self):
+        text = GOOD.replace("jobs:\n", "defaults:\n  run:\n    shell: bash\n  other:\n    x: y\njobs:\n")
+        self.assert_rejected(text, "defaults may only contain")
+
+    def test_shell_behavior_env_rejected_at_every_level(self):
+        workflow = GOOD.replace("jobs:\n", "env:\n  BASH_ENV: ./x.sh\njobs:\n")
+        job = GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    env:\n      SHELLOPTS: x\n")
+        step = GOOD.replace("        run: |\n", "        env:\n          path: /tmp/fake\n        run: |\n")
+        for label, text in (("workflow", workflow), ("job", job), ("step", step)):
+            with self.subTest(level=label):
+                self.assert_rejected(text, "changes shell/loader behavior")
+
+    def test_ordinary_env_allowed(self):
+        text = GOOD.replace("jobs:\n", "env:\n  CARGO_TERM_COLOR: always\njobs:\n")
+        self.assertEqual(errors_for(text), [])
+
+    def test_github_env_write_rejected(self):
+        self.assert_rejected(GOOD.replace('echo "hello"', 'echo "X=1" >> "$GITHUB_ENV"'), "GITHUB_ENV/GITHUB_PATH")
+        self.assert_rejected(GOOD.replace('echo "hello"', 'echo /tmp >> $github_path'), "GITHUB_ENV/GITHUB_PATH")
+
+    def test_secrets_context_case_and_spacing_variants_rejected(self):
+        for form in ("${{ SECRETS.PAT }}", "${{ Secrets.PAT }}", "${{ secrets . PAT }}", "${{ toJSON(SECRETS) }}"):
+            with self.subTest(form=form):
+                text = GOOD.replace("        run: |\n", f"        env:\n          V: {form}\n        run: |\n")
+                self.assert_rejected(text, "secrets")
+
+    def test_github_token_case_and_spacing_variants_allowed(self):
+        for form in ("${{ secrets.GITHUB_TOKEN }}", "${{ SECRETS.github_token }}", "${{ secrets . GITHUB_TOKEN }}"):
+            with self.subTest(form=form):
+                text = GOOD.replace("        run: |\n", f"        env:\n          V: {form}\n        run: |\n")
+                self.assertEqual(errors_for(text), [])
+
+    def test_github_token_does_not_whitelist_a_second_secret(self):
+        text = GOOD.replace("        run: |\n", "        env:\n          V: ${{ SECRETS.GITHUB_TOKEN }}${{ Secrets.PAT }}\n        run: |\n")
+        self.assert_rejected(text, "secrets")
+
+    def test_condition_normalization_variants_rejected(self):
+        # Equivalent-looking spellings are not normalized; only exact reviewed forms pass.
+        for form in ("hashFiles('Cargo.toml') != ''", "${{hashFiles('Cargo.toml') != ''}}", "${{ HASHFILES('Cargo.toml') != '' }}"):
+            with self.subTest(form=form):
+                text = GOOD.replace("      - name: Test\n", f"      - name: Test\n        if: {form}\n")
+                self.assert_rejected(text, "condition")
+
+    def test_untrusted_context_case_variant_in_run_rejected(self):
+        self.assert_rejected(GOOD.replace('echo "hello"', 'echo "${{ GITHUB.HEAD_REF }}"'), "run script")
+
     def test_local_action_allowed(self):
         text = GOOD.replace(f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n",
                             f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n"
