@@ -19,7 +19,9 @@ Humans and coding agents are welcome. You do not need permission to propose a co
 
 > Read README.md, AGENTS.md, BACKLOG.md, and the relevant architecture and security docs. Pick exactly one ready task (or implement the task I specify). Check the latest main and existing issues/PRs to avoid duplication. Work on a new branch in my fork. Implement only the task's acceptance criteria, add tests, run the relevant checks, and document any limitations. Do not access secrets, execute untrusted code outside an isolated environment, make unrelated changes, push to upstream main, or merge your own PR. Prepare a focused PR with the task ID, summary, test evidence, risks and remaining work. If a prerequisite, permission or decision is missing, stop and explain it.
 
-If you are already an agent in a local checkout: start with [AGENTS.md](AGENTS.md). A completed task means an independently reviewable PR, not a self-merge.
+If you are already an agent in a local checkout: start with [AGENTS.md](AGENTS.md). A completed task means an independently reviewable PR, not a self-merge. Claude Code loads [CLAUDE.md](CLAUDE.md), which imports the same agent instructions automatically.
+
+Low-risk PRs may be merged automatically by the independent review service only after all required checks pass and the latest diff has been reviewed. Risky or inconclusive PRs are escalated for human review. See [merge policy](docs/PR_REVIEW.md).
 
 ## What we are building
 

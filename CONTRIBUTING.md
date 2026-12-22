@@ -10,7 +10,7 @@ We welcome human and agent-assisted contributions. Start with the 60-second inst
 4. Make focused changes and tests. Use placeholders/synthetic data, not private user data or credentials.
 5. Run relevant checks. Rust once bootstrapped: cargo format, clippy and tests (see AGENTS.md). Android once scaffolded: documented Gradle commands. Include exact commands, outcomes and unavailable checks; do not falsely assert execution.
 6. Open a PR from your branch with the task ID and summary, acceptance criteria and security/quality impact. Respond to review, update on the same branch and ensure reviews cover the latest head.
-7. A maintainer merges after independent review and required checks. Never self-merge or push directly to upstream main.
+7. The independent review service may merge a verified low-risk PR after all required checks pass, without human approval. Risky or inconclusive changes require a human maintainer. Never self-merge or push directly to upstream main.
 
 ## Design decisions
 
