@@ -1,0 +1,139 @@
+{
+  "schemaVersion": 0,
+  "name": "Expense Log",
+  "description": "Synthetic CRUD fixture: categorized expenses with totals.",
+  "entities": [
+    {
+      "id": "expense",
+      "label": "Expense",
+      "fields": [
+        {
+          "id": "label",
+          "type": "string",
+          "required": true,
+          "maxLength": 120
+        },
+        {
+          "id": "amountCents",
+          "type": "integer",
+          "required": true,
+          "min": 0,
+          "max": 100000000
+        },
+        {
+          "id": "category",
+          "type": "enum",
+          "required": true
+        },
+        {
+          "id": "spentOn",
+          "type": "date",
+          "required": false
+        }
+      ]
+    }
+  ],
+  "screens": [
+    {
+      "id": "home",
+      "title": "Expenses",
+      "components": [
+        {
+          "kind": "stat",
+          "label": "Total",
+          "value": {
+            "kind": "aggregate",
+            "fn": "sum",
+            "entity": "expense",
+            "field": "amountCents"
+          }
+        },
+        {
+          "kind": "stat",
+          "label": "Food",
+          "value": {
+            "kind": "aggregate",
+            "fn": "sum",
+            "entity": "expense",
+            "field": "amountCents",
+            "where": {
+              "field": "category",
+              "equals": "food"
+            }
+          }
+        },
+        {
+          "kind": "list",
+          "label": "All expenses",
+          "entity": "expense",
+          "fields": [
+            "label",
+            "amountCents",
+            "category"
+          ],
+          "limit": 200,
+          "rowActions": [
+            "editExpense",
+            "deleteExpense"
+          ]
+        },
+        {
+          "kind": "form",
+          "label": "Add expense",
+          "entity": "expense",
+          "action": "addExpense"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "addExpense",
+      "op": "create",
+      "entity": "expense",
+      "values": {
+        "label": {
+          "kind": "input",
+          "field": "label"
+        },
+        "amountCents": {
+          "kind": "input",
+          "field": "amountCents"
+        },
+        "category": {
+          "kind": "input",
+          "field": "category"
+        },
+        "spentOn": {
+          "kind": "input",
+          "field": "spentOn"
+        }
+      }
+    },
+    {
+      "id": "editExpense",
+      "op": "update",
+      "entity": "expense",
+      "values": {
+        "label": {
+          "kind": "input",
+          "field": "label"
+        },
+        "amountCents": {
+          "kind": "input",
+          "field": "amountCents"
+        }
+      }
+    },
+    {
+      "id": "deleteExpense",
+      "op": "delete",
+      "entity": "expense",
+      "confirm": true
+    }
+  ],
+  "capabilities": [
+    "storage:self",
+    "ui"
+  ]
+}

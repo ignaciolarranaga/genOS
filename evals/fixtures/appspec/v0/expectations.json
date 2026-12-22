@@ -1,0 +1,196 @@
+{
+  "schema": "schemas/appspec-v0.schema.json",
+  "fixtures": [
+    {
+      "fixture": "valid/expense-log.json",
+      "layer": "valid",
+      "reason": "Must pass schema, limits and semantic validation"
+    },
+    {
+      "fixture": "valid/table-tennis.json",
+      "layer": "valid",
+      "reason": "Must pass schema, limits and semantic validation"
+    },
+    {
+      "fixture": "invalid-schema/capability-escalation.json",
+      "layer": "schema",
+      "instancePath": "/capabilities/2",
+      "keyword": "enum",
+      "reason": "Unknown/forbidden capability fails closed"
+    },
+    {
+      "fixture": "invalid-schema/delete-without-confirm.json",
+      "layer": "schema",
+      "instancePath": "/actions/2",
+      "keyword": "required",
+      "reason": "Destructive delete must be marked for host confirmation"
+    },
+    {
+      "fixture": "invalid-schema/enum-without-values.json",
+      "layer": "schema",
+      "instancePath": "/entities/0/fields/2",
+      "keyword": "required",
+      "reason": "Enum fields need a closed value list"
+    },
+    {
+      "fixture": "invalid-schema/integer-literal-out-of-range.json",
+      "layer": "schema",
+      "instancePath": "/actions/7/value/value",
+      "keyword": "maximum",
+      "reason": "Integer literals must be within the JSON-safe range"
+    },
+    {
+      "fixture": "invalid-schema/invalid-identifier.json",
+      "layer": "schema",
+      "instancePath": "/entities/0/id",
+      "keyword": "pattern",
+      "reason": "Identifiers are restricted; no path-like or arbitrary strings"
+    },
+    {
+      "fixture": "invalid-schema/missing-capabilities.json",
+      "layer": "schema",
+      "instancePath": "",
+      "keyword": "required",
+      "reason": "Capabilities must be declared explicitly"
+    },
+    {
+      "fixture": "invalid-schema/name-too-long.json",
+      "layer": "schema",
+      "instancePath": "/name",
+      "keyword": "maxLength",
+      "reason": "String size limit"
+    },
+    {
+      "fixture": "invalid-schema/too-many-screens.json",
+      "layer": "schema",
+      "instancePath": "/screens",
+      "keyword": "maxItems",
+      "reason": "Count limit: at most 50 screens"
+    },
+    {
+      "fixture": "invalid-schema/unknown-expression-kind.json",
+      "layer": "schema",
+      "instancePath": "/screens/0/components/0/value/kind",
+      "keyword": "enum",
+      "reason": "No eval or source-code expressions"
+    },
+    {
+      "fixture": "invalid-schema/unknown-field-type.json",
+      "layer": "schema",
+      "instancePath": "/entities/0/fields/1/type",
+      "keyword": "enum",
+      "reason": "Unsupported scalar type"
+    },
+    {
+      "fixture": "invalid-schema/unknown-operation.json",
+      "layer": "schema",
+      "instancePath": "/actions/3/op",
+      "keyword": "enum",
+      "reason": "Unknown action operation"
+    },
+    {
+      "fixture": "invalid-schema/unknown-root-key.json",
+      "layer": "schema",
+      "instancePath": "",
+      "keyword": "additionalProperties",
+      "reason": "Unknown key; a spec cannot set its own app identity"
+    },
+    {
+      "fixture": "invalid-schema/unsupported-version.json",
+      "layer": "schema",
+      "instancePath": "/schemaVersion",
+      "keyword": "const",
+      "reason": "Only schemaVersion 0 is supported"
+    },
+    {
+      "fixture": "invalid-limits/expression-too-deep.json",
+      "layer": "limits",
+      "code": "E_DEPTH_LIMIT",
+      "reason": "JSON nesting deeper than 32; parser must reject without relying on the JSON library recursion default"
+    },
+    {
+      "fixture": "invalid-semantic/arithmetic-on-boolean.json",
+      "layer": "semantic",
+      "code": "E_TYPE_MISMATCH",
+      "path": "/actions/0/value/right",
+      "reason": "Arithmetic requires integer operands"
+    },
+    {
+      "fixture": "invalid-semantic/duplicate-action-id.json",
+      "layer": "semantic",
+      "code": "E_DUPLICATE_ID",
+      "path": "/actions/1/id",
+      "reason": "Action IDs must be unique"
+    },
+    {
+      "fixture": "invalid-semantic/duplicate-entity-id.json",
+      "layer": "semantic",
+      "code": "E_DUPLICATE_ID",
+      "path": "/entities/1/id",
+      "reason": "Entity IDs must be unique"
+    },
+    {
+      "fixture": "invalid-semantic/initial-outside-range.json",
+      "layer": "semantic",
+      "code": "E_INVALID_RANGE",
+      "path": "/state/0/initial",
+      "reason": "Initial state value outside declared min/max"
+    },
+    {
+      "fixture": "invalid-semantic/invalid-range.json",
+      "layer": "semantic",
+      "code": "E_INVALID_RANGE",
+      "path": "/entities/0/fields/1",
+      "reason": "min greater than max"
+    },
+    {
+      "fixture": "invalid-semantic/missing-action-reference.json",
+      "layer": "semantic",
+      "code": "E_UNKNOWN_REFERENCE",
+      "path": "/screens/0/components/3/action",
+      "reason": "Form references an undefined action"
+    },
+    {
+      "fixture": "invalid-semantic/missing-entity-reference.json",
+      "layer": "semantic",
+      "code": "E_UNKNOWN_REFERENCE",
+      "path": "/actions/0/entity",
+      "reason": "Action targets an undefined entity"
+    },
+    {
+      "fixture": "invalid-semantic/missing-field-reference.json",
+      "layer": "semantic",
+      "code": "E_UNKNOWN_REFERENCE",
+      "path": "/screens/0/components/2/fields/3",
+      "reason": "List shows a field the entity does not have"
+    },
+    {
+      "fixture": "invalid-semantic/missing-storage-capability.json",
+      "layer": "semantic",
+      "code": "E_CAPABILITY_NOT_DECLARED",
+      "path": "/capabilities",
+      "reason": "Spec uses storage without declaring storage:self"
+    },
+    {
+      "fixture": "invalid-semantic/recursive-sequence.json",
+      "layer": "semantic",
+      "code": "E_RECURSIVE_SEQUENCE",
+      "path": "/actions/2/steps/2",
+      "reason": "Sequences may not reference themselves or other sequences"
+    },
+    {
+      "fixture": "invalid-semantic/type-mismatch.json",
+      "layer": "semantic",
+      "code": "E_TYPE_MISMATCH",
+      "path": "/actions/0/values/amountCents",
+      "reason": "String literal assigned to integer field"
+    },
+    {
+      "fixture": "invalid-semantic/unknown-state.json",
+      "layer": "semantic",
+      "code": "E_UNKNOWN_REFERENCE",
+      "path": "/actions/0/state",
+      "reason": "setState targets undeclared state"
+    }
+  ]
+}

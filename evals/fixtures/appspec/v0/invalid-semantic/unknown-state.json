@@ -1,0 +1,464 @@
+{
+  "schemaVersion": 0,
+  "name": "Table Tennis Game",
+  "description": "Synthetic state-machine fixture: first to 11, win by 2, saved match history.",
+  "entities": [
+    {
+      "id": "match",
+      "fields": [
+        {
+          "id": "scoreA",
+          "type": "integer",
+          "required": true,
+          "min": 0,
+          "max": 1000
+        },
+        {
+          "id": "scoreB",
+          "type": "integer",
+          "required": true,
+          "min": 0,
+          "max": 1000
+        },
+        {
+          "id": "winner",
+          "type": "enum",
+          "required": true,
+          "values": [
+            "playerA",
+            "playerB"
+          ]
+        }
+      ]
+    }
+  ],
+  "state": [
+    {
+      "id": "a",
+      "type": "integer",
+      "initial": 0,
+      "min": 0,
+      "max": 1000
+    },
+    {
+      "id": "b",
+      "type": "integer",
+      "initial": 0,
+      "min": 0,
+      "max": 1000
+    },
+    {
+      "id": "phase",
+      "type": "enum",
+      "values": [
+        "playing",
+        "wonA",
+        "wonB"
+      ],
+      "initial": "playing"
+    }
+  ],
+  "screens": [
+    {
+      "id": "game",
+      "title": "Game",
+      "components": [
+        {
+          "kind": "stat",
+          "label": "Player A",
+          "value": {
+            "kind": "state",
+            "id": "a"
+          }
+        },
+        {
+          "kind": "stat",
+          "label": "Player B",
+          "value": {
+            "kind": "state",
+            "id": "b"
+          }
+        },
+        {
+          "kind": "button",
+          "label": "Point A",
+          "action": "pointA"
+        },
+        {
+          "kind": "button",
+          "label": "Point B",
+          "action": "pointB"
+        },
+        {
+          "kind": "button",
+          "label": "Save match",
+          "action": "saveMatch"
+        },
+        {
+          "kind": "button",
+          "label": "History",
+          "action": "openHistory"
+        }
+      ]
+    },
+    {
+      "id": "history",
+      "title": "History",
+      "components": [
+        {
+          "kind": "list",
+          "entity": "match",
+          "fields": [
+            "scoreA",
+            "scoreB",
+            "winner"
+          ],
+          "limit": 100
+        },
+        {
+          "kind": "button",
+          "label": "Back",
+          "action": "openGame"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "scoreA",
+      "op": "setState",
+      "when": {
+        "kind": "binary",
+        "op": "eq",
+        "left": {
+          "kind": "state",
+          "id": "phase"
+        },
+        "right": {
+          "kind": "literal",
+          "value": "playing"
+        }
+      },
+      "state": "c",
+      "value": {
+        "kind": "binary",
+        "op": "add",
+        "left": {
+          "kind": "state",
+          "id": "a"
+        },
+        "right": {
+          "kind": "literal",
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "finishA",
+      "op": "setState",
+      "when": {
+        "kind": "binary",
+        "op": "and",
+        "left": {
+          "kind": "binary",
+          "op": "eq",
+          "left": {
+            "kind": "state",
+            "id": "phase"
+          },
+          "right": {
+            "kind": "literal",
+            "value": "playing"
+          }
+        },
+        "right": {
+          "kind": "not",
+          "operand": {
+            "kind": "binary",
+            "op": "lt",
+            "left": {
+              "kind": "state",
+              "id": "a"
+            },
+            "right": {
+              "kind": "literal",
+              "value": 11
+            }
+          }
+        }
+      },
+      "state": "phase",
+      "value": {
+        "kind": "if",
+        "cond": {
+          "kind": "binary",
+          "op": "ge",
+          "left": {
+            "kind": "binary",
+            "op": "sub",
+            "left": {
+              "kind": "state",
+              "id": "a"
+            },
+            "right": {
+              "kind": "state",
+              "id": "b"
+            }
+          },
+          "right": {
+            "kind": "literal",
+            "value": 2
+          }
+        },
+        "then": {
+          "kind": "literal",
+          "value": "wonA"
+        },
+        "else": {
+          "kind": "literal",
+          "value": "playing"
+        }
+      }
+    },
+    {
+      "id": "pointA",
+      "op": "sequence",
+      "when": {
+        "kind": "binary",
+        "op": "eq",
+        "left": {
+          "kind": "state",
+          "id": "phase"
+        },
+        "right": {
+          "kind": "literal",
+          "value": "playing"
+        }
+      },
+      "steps": [
+        "scoreA",
+        "finishA"
+      ]
+    },
+    {
+      "id": "scoreB",
+      "op": "setState",
+      "when": {
+        "kind": "binary",
+        "op": "eq",
+        "left": {
+          "kind": "state",
+          "id": "phase"
+        },
+        "right": {
+          "kind": "literal",
+          "value": "playing"
+        }
+      },
+      "state": "b",
+      "value": {
+        "kind": "binary",
+        "op": "add",
+        "left": {
+          "kind": "state",
+          "id": "b"
+        },
+        "right": {
+          "kind": "literal",
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "finishB",
+      "op": "setState",
+      "when": {
+        "kind": "binary",
+        "op": "and",
+        "left": {
+          "kind": "binary",
+          "op": "eq",
+          "left": {
+            "kind": "state",
+            "id": "phase"
+          },
+          "right": {
+            "kind": "literal",
+            "value": "playing"
+          }
+        },
+        "right": {
+          "kind": "not",
+          "operand": {
+            "kind": "binary",
+            "op": "lt",
+            "left": {
+              "kind": "state",
+              "id": "b"
+            },
+            "right": {
+              "kind": "literal",
+              "value": 11
+            }
+          }
+        }
+      },
+      "state": "phase",
+      "value": {
+        "kind": "if",
+        "cond": {
+          "kind": "binary",
+          "op": "ge",
+          "left": {
+            "kind": "binary",
+            "op": "sub",
+            "left": {
+              "kind": "state",
+              "id": "b"
+            },
+            "right": {
+              "kind": "state",
+              "id": "a"
+            }
+          },
+          "right": {
+            "kind": "literal",
+            "value": 2
+          }
+        },
+        "then": {
+          "kind": "literal",
+          "value": "wonB"
+        },
+        "else": {
+          "kind": "literal",
+          "value": "playing"
+        }
+      }
+    },
+    {
+      "id": "pointB",
+      "op": "sequence",
+      "when": {
+        "kind": "binary",
+        "op": "eq",
+        "left": {
+          "kind": "state",
+          "id": "phase"
+        },
+        "right": {
+          "kind": "literal",
+          "value": "playing"
+        }
+      },
+      "steps": [
+        "scoreB",
+        "finishB"
+      ]
+    },
+    {
+      "id": "recordMatch",
+      "op": "create",
+      "when": {
+        "kind": "not",
+        "operand": {
+          "kind": "binary",
+          "op": "eq",
+          "left": {
+            "kind": "state",
+            "id": "phase"
+          },
+          "right": {
+            "kind": "literal",
+            "value": "playing"
+          }
+        }
+      },
+      "entity": "match",
+      "values": {
+        "scoreA": {
+          "kind": "state",
+          "id": "a"
+        },
+        "scoreB": {
+          "kind": "state",
+          "id": "b"
+        },
+        "winner": {
+          "kind": "if",
+          "cond": {
+            "kind": "binary",
+            "op": "eq",
+            "left": {
+              "kind": "state",
+              "id": "phase"
+            },
+            "right": {
+              "kind": "literal",
+              "value": "wonA"
+            }
+          },
+          "then": {
+            "kind": "literal",
+            "value": "playerA"
+          },
+          "else": {
+            "kind": "literal",
+            "value": "playerB"
+          }
+        }
+      }
+    },
+    {
+      "id": "resetA",
+      "op": "setState",
+      "state": "a",
+      "value": {
+        "kind": "literal",
+        "value": 0
+      }
+    },
+    {
+      "id": "resetB",
+      "op": "setState",
+      "state": "b",
+      "value": {
+        "kind": "literal",
+        "value": 0
+      }
+    },
+    {
+      "id": "resetPhase",
+      "op": "setState",
+      "state": "phase",
+      "value": {
+        "kind": "literal",
+        "value": "playing"
+      }
+    },
+    {
+      "id": "saveMatch",
+      "op": "sequence",
+      "steps": [
+        "recordMatch",
+        "resetA",
+        "resetB",
+        "resetPhase"
+      ]
+    },
+    {
+      "id": "openHistory",
+      "op": "navigate",
+      "screen": "history"
+    },
+    {
+      "id": "openGame",
+      "op": "navigate",
+      "screen": "game"
+    }
+  ],
+  "capabilities": [
+    "storage:self",
+    "ui"
+  ]
+}

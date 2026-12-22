@@ -1,0 +1,462 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ignaciolarranaga/genOS/schemas/appspec-v0.schema.json",
+  "title": "genOS AppSpec v0",
+  "description": "Syntactic contract for AppSpec schemaVersion 0 (GO-002). Passing this schema is necessary but NOT sufficient: byte-size/depth limits, total counts, references, types and policy are enforced by the trusted parser and compiler (see docs/APP_SPEC.md). Unknown keys are rejected everywhere.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "name", "entities", "screens", "actions", "capabilities"],
+  "properties": {
+    "schemaVersion": { "const": 0 },
+    "name": { "$ref": "#/$defs/label" },
+    "description": { "type": "string", "maxLength": 500 },
+    "entities": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/entity" }
+    },
+    "state": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/stateVar" }
+    },
+    "screens": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": { "$ref": "#/$defs/screen" }
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": { "$ref": "#/$defs/action" }
+    },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 2,
+      "items": { "enum": ["storage:self", "ui"] }
+    }
+  },
+  "$defs": {
+    "id": {
+      "description": "Spec-local identifier. Never an app, record or host identity.",
+      "type": "string",
+      "pattern": "^[a-z][A-Za-z0-9]{0,63}$"
+    },
+    "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "safeInteger": {
+      "description": "Integers are limited to the IEEE-754 safe range so every JSON parser reads them exactly.",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    },
+    "enumValues": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    },
+    "scalar": {
+      "oneOf": [
+        { "type": "string", "maxLength": 4096 },
+        { "$ref": "#/$defs/safeInteger" },
+        { "type": "boolean" }
+      ]
+    },
+
+    "entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "fields"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "label": { "$ref": "#/$defs/label" },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/field" }
+        }
+      }
+    },
+    "field": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "label": { "$ref": "#/$defs/label" },
+        "type": { "enum": ["string", "integer", "boolean", "date", "enum", "reference"] },
+        "required": { "type": "boolean" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "id": true, "label": true, "required": true,
+            "type": { "const": "string" },
+            "maxLength": { "type": "integer", "minimum": 1, "maximum": 4096 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "id": true, "label": true, "required": true,
+            "type": { "const": "integer" },
+            "min": { "$ref": "#/$defs/safeInteger" },
+            "max": { "$ref": "#/$defs/safeInteger" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "id": true, "label": true, "required": true,
+            "type": { "enum": ["boolean", "date"] }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["values"],
+          "properties": {
+            "id": true, "label": true, "required": true,
+            "type": { "const": "enum" },
+            "values": { "$ref": "#/$defs/enumValues" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["entity"],
+          "properties": {
+            "id": true, "label": true, "required": true,
+            "type": { "const": "reference" },
+            "entity": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+
+    "stateVar": {
+      "description": "App-level state (for example scores or a current phase). Initial value is mandatory; the host persists state per app.",
+      "type": "object",
+      "required": ["id", "type", "initial"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "type": { "enum": ["integer", "boolean", "string", "enum"] }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "id": true,
+            "type": { "const": "integer" },
+            "initial": { "$ref": "#/$defs/safeInteger" },
+            "min": { "$ref": "#/$defs/safeInteger" },
+            "max": { "$ref": "#/$defs/safeInteger" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "id": true,
+            "type": { "const": "boolean" },
+            "initial": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "id": true,
+            "type": { "const": "string" },
+            "initial": { "type": "string", "maxLength": 4096 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["values"],
+          "properties": {
+            "id": true,
+            "type": { "const": "enum" },
+            "values": { "$ref": "#/$defs/enumValues" },
+            "initial": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+
+    "screen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "components"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "title": { "$ref": "#/$defs/label" },
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": { "$ref": "#/$defs/component" }
+        }
+      }
+    },
+    "component": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["text", "list", "form", "button", "stat"] }
+      },
+      "oneOf": [
+        {
+          "required": ["text"],
+          "properties": {
+            "kind": { "const": "text" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 500 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["entity", "fields"],
+          "properties": {
+            "kind": { "const": "list" },
+            "label": { "$ref": "#/$defs/label" },
+            "entity": { "$ref": "#/$defs/id" },
+            "fields": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": { "$ref": "#/$defs/id" }
+            },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+            "rowActions": {
+              "type": "array",
+              "maxItems": 4,
+              "items": { "$ref": "#/$defs/id" }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["entity", "action"],
+          "properties": {
+            "kind": { "const": "form" },
+            "label": { "$ref": "#/$defs/label" },
+            "entity": { "$ref": "#/$defs/id" },
+            "action": { "$ref": "#/$defs/id" },
+            "fields": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": { "$ref": "#/$defs/id" }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["label", "action"],
+          "properties": {
+            "kind": { "const": "button" },
+            "label": { "$ref": "#/$defs/label" },
+            "action": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["label", "value"],
+          "properties": {
+            "kind": { "const": "stat" },
+            "label": { "$ref": "#/$defs/label" },
+            "value": { "$ref": "#/$defs/expr" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+
+    "action": {
+      "type": "object",
+      "required": ["id", "op"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "op": { "enum": ["create", "update", "delete", "setState", "navigate", "sequence"] }
+      },
+      "oneOf": [
+        {
+          "required": ["entity", "values"],
+          "properties": {
+            "id": true,
+            "op": { "const": "create" },
+            "when": { "$ref": "#/$defs/expr" },
+            "entity": { "$ref": "#/$defs/id" },
+            "values": { "$ref": "#/$defs/fieldValues" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Update the record the user selected (host-supplied record identity; specs never name record IDs).",
+          "required": ["entity", "values"],
+          "properties": {
+            "id": true,
+            "op": { "const": "update" },
+            "when": { "$ref": "#/$defs/expr" },
+            "entity": { "$ref": "#/$defs/id" },
+            "values": { "$ref": "#/$defs/fieldValues" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Delete the selected record. Destructive: host must confirm with host-owned UI text.",
+          "required": ["entity", "confirm"],
+          "properties": {
+            "id": true,
+            "op": { "const": "delete" },
+            "when": { "$ref": "#/$defs/expr" },
+            "entity": { "$ref": "#/$defs/id" },
+            "confirm": { "const": true }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["state", "value"],
+          "properties": {
+            "id": true,
+            "op": { "const": "setState" },
+            "when": { "$ref": "#/$defs/expr" },
+            "state": { "$ref": "#/$defs/id" },
+            "value": { "$ref": "#/$defs/expr" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["screen"],
+          "properties": {
+            "id": true,
+            "op": { "const": "navigate" },
+            "when": { "$ref": "#/$defs/expr" },
+            "screen": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run other actions in order as one transaction; any failure rolls back all of them. References to other sequences are rejected semantically (no recursion).",
+          "required": ["steps"],
+          "properties": {
+            "id": true,
+            "op": { "const": "sequence" },
+            "when": { "$ref": "#/$defs/expr" },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": { "$ref": "#/$defs/id" }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "fieldValues": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "propertyNames": { "$ref": "#/$defs/id" },
+      "additionalProperties": { "$ref": "#/$defs/expr" }
+    },
+
+    "expr": {
+      "description": "Bounded expression AST. No eval, functions, loops or string code. Depth (max 32) and step budgets are enforced by the parser/interpreter, not by this schema.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["literal", "input", "field", "state", "binary", "not", "if", "aggregate"] }
+      },
+      "oneOf": [
+        {
+          "required": ["value"],
+          "properties": {
+            "kind": { "const": "literal" },
+            "value": { "$ref": "#/$defs/scalar" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A value the user typed into the invoking form.",
+          "required": ["field"],
+          "properties": {
+            "kind": { "const": "input" },
+            "field": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A field of the currently selected record (update/delete/row actions).",
+          "required": ["field"],
+          "properties": {
+            "kind": { "const": "field" },
+            "field": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["id"],
+          "properties": {
+            "kind": { "const": "state" },
+            "id": { "$ref": "#/$defs/id" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["op", "left", "right"],
+          "properties": {
+            "kind": { "const": "binary" },
+            "op": { "enum": ["add", "sub", "mul", "div", "mod", "eq", "ne", "lt", "le", "gt", "ge", "and", "or"] },
+            "left": { "$ref": "#/$defs/expr" },
+            "right": { "$ref": "#/$defs/expr" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["operand"],
+          "properties": {
+            "kind": { "const": "not" },
+            "operand": { "$ref": "#/$defs/expr" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["cond", "then", "else"],
+          "properties": {
+            "kind": { "const": "if" },
+            "cond": { "$ref": "#/$defs/expr" },
+            "then": { "$ref": "#/$defs/expr" },
+            "else": { "$ref": "#/$defs/expr" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Bounded aggregate over the app's own records of one entity.",
+          "required": ["fn", "entity"],
+          "properties": {
+            "kind": { "const": "aggregate" },
+            "fn": { "enum": ["count", "sum", "min", "max"] },
+            "entity": { "$ref": "#/$defs/id" },
+            "field": { "$ref": "#/$defs/id" },
+            "where": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["field", "equals"],
+              "properties": {
+                "field": { "$ref": "#/$defs/id" },
+                "equals": { "$ref": "#/$defs/scalar" }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
