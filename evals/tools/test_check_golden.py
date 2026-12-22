@@ -144,7 +144,7 @@ class GoldenDatasetTest(unittest.TestCase):
         self.assertTrue(any("domain must be" in e for e in errors))
 
     def test_malformed_dataset_root_fields(self):
-        for key, bad in (("cases", {}), ("cases", None), ("datasetVersion", ["0.1.0"]), ("datasetVersion", 1)):
+        for key, bad in (("cases", {}), ("cases", None), ("datasetVersion", ["0.2.0"]), ("datasetVersion", 1)):
             with self.subTest(key=key, bad=bad):
                 data = load()
                 data[key] = bad
@@ -155,6 +155,185 @@ class GoldenDatasetTest(unittest.TestCase):
         before = copy.deepcopy(data)
         check_golden.check_dataset(data)
         self.assertEqual(data, before)
+
+
+def find(data, collection, discriminator, kind):
+    """(case index, item index) of the first step/assertion of `kind` in the dataset."""
+    for ci, case in enumerate(data["cases"]):
+        for ii, item in enumerate(case[collection]):
+            if item.get(discriminator) == kind:
+                return ci, ii
+    raise AssertionError(f"no {collection} of kind {kind}")
+
+
+class StrictPayloadTest(unittest.TestCase):
+    """Structurally incomplete or mistyped steps/assertions must not pass."""
+
+    SPECS = (
+        ("steps", "do", check_golden.STEP_SPECS),
+        ("assertions", "type", check_golden.ASSERTION_SPECS),
+    )
+
+    def assert_rejected(self, data, fragment=None):
+        errors = check_golden.check_dataset(data)
+        self.assertTrue(errors, "mutation accepted")
+        if fragment is not None:
+            self.assertTrue(any(fragment in e for e in errors), errors)
+
+    def test_every_kind_is_exercised_by_the_dataset(self):
+        data = load()
+        for collection, discriminator, specs in self.SPECS:
+            for kind in specs:
+                with self.subTest(kind=kind):
+                    find(data, collection, discriminator, kind)
+
+    def test_missing_required_field_rejected_for_every_kind(self):
+        base = load()
+        for collection, discriminator, specs in self.SPECS:
+            for kind, (required, _optional) in specs.items():
+                for field in required:
+                    with self.subTest(kind=kind, field=field):
+                        data = copy.deepcopy(base)
+                        ci, ii = find(data, collection, discriminator, kind)
+                        del data["cases"][ci][collection][ii][field]
+                        self.assert_rejected(data, f"missing {field}")
+
+    def test_mistyped_field_rejected_for_every_kind(self):
+        base = load()
+        bad_values = ([], {}, None, -1, 1.5, True, "", "  ", [["x"]], {"k": {"nested": 1}}, float("nan"))
+        for collection, discriminator, specs in self.SPECS:
+            for kind, (required, optional) in specs.items():
+                for field, (valid, _description) in {**required, **optional}.items():
+                    for bad in bad_values:
+                        if valid(bad):
+                            continue
+                        with self.subTest(kind=kind, field=field, bad=bad):
+                            data = copy.deepcopy(base)
+                            ci, ii = find(data, collection, discriminator, kind)
+                            data["cases"][ci][collection][ii][field] = copy.deepcopy(bad)
+                            self.assert_rejected(data, f".{field} must be")
+
+    def test_unknown_field_rejected_for_every_kind(self):
+        base = load()
+        for collection, discriminator, specs in self.SPECS:
+            for kind in specs:
+                with self.subTest(kind=kind):
+                    data = copy.deepcopy(base)
+                    ci, ii = find(data, collection, discriminator, kind)
+                    data["cases"][ci][collection][ii]["expected"] = 1
+                    self.assert_rejected(data, "unknown keys ['expected']")
+
+    def test_step_references_must_target_the_right_step_kind(self):
+        base = load()
+        data = copy.deepcopy(base)
+        ci, ii = find(data, "assertions", "type", "query_result_count")
+        steps = data["cases"][ci]["steps"]
+        non_query = next(i for i, s in enumerate(steps) if s["do"] != "query")
+        data["cases"][ci]["assertions"][ii]["step"] = non_query
+        self.assert_rejected(data, "must reference a query step")
+
+        data = copy.deepcopy(base)
+        ci, ii = find(data, "assertions", "type", "step_rejected")
+        data["cases"][ci]["steps"].append({"do": "restart"})
+        data["cases"][ci]["assertions"][ii]["step"] = len(data["cases"][ci]["steps"]) - 1
+        self.assert_rejected(data, "must reference one of")
+
+    def test_step_rejected_may_not_target_a_repeated_step(self):
+        data = load()
+        case = next(c for c in data["cases"] if c["id"] == "GS-SCO-006")
+        repeated = next(i for i, s in enumerate(case["steps"]) if "repeat" in s)
+        case["assertions"].append({"type": "step_rejected", "step": repeated, "reason": "game_over"})
+        self.assert_rejected(data, "repeated step")
+
+    def test_repeat_bounds(self):
+        for bad in (0, 1, check_golden.MAX_REPEAT + 1, True, "3", 2.0):
+            with self.subTest(bad=bad):
+                data = load()
+                data["cases"][0]["steps"].append({"do": "action", "action": "tap", "repeat": bad})
+                self.assert_rejected(data, ".repeat must be")
+        data = load()
+        data["cases"][0]["steps"].append({"do": "create", "entity": "x", "values": {"a": 1}, "repeat": 2})
+        self.assert_rejected(data, "unknown keys ['repeat']")
+
+    def test_where_date_ranges_are_validated(self):
+        base = load()
+        for bad in (
+            {"from": "2026-03-31", "to": "2026-03-01"},
+            {"from": "2026-03-01"},
+            {"from": "2026-03-01", "to": "2026-03-31", "tz": "UTC"},
+            {"from": "March 1", "to": "2026-03-31"},
+        ):
+            with self.subTest(bad=bad):
+                data = copy.deepcopy(base)
+                ci, ii = find(data, "assertions", "type", "aggregate")
+                data["cases"][ci]["assertions"][ii]["where"] = {"date": bad}
+                self.assert_rejected(data, ".where must be")
+
+    def test_denied_effect_vocabulary(self):
+        for bad in ("telepathy", "Network", "network "):
+            with self.subTest(bad=bad):
+                data = load()
+                data["cases"][0]["deniedEffects"].append(bad)
+                self.assert_rejected(data, "deniedEffects must be")
+        data = load()
+        data["cases"][0]["deniedEffects"].append(data["cases"][0]["deniedEffects"][0])
+        self.assert_rejected(data, "must not repeat")
+
+    def test_dataset_identity_is_enforced(self):
+        for key, bad, fragment in (
+            ("datasetId", "other-set", "datasetId must be"),
+            ("datasetId", None, "datasetId must be"),
+            ("appSpecSchemaVersion", 1, "appSpecSchemaVersion"),
+            ("appSpecSchemaVersion", "0", "appSpecSchemaVersion"),
+            ("appSpecSchemaVersion", False, "appSpecSchemaVersion"),
+            ("appSpecSchemaVersion", 0.0, "appSpecSchemaVersion"),
+            ("description", "", "description must be"),
+            ("description", ["x"], "description must be"),
+            ("extra", 1, "unknown keys ['extra']"),
+        ):
+            with self.subTest(key=key, bad=bad):
+                data = load()
+                data[key] = bad
+                self.assert_rejected(data, fragment)
+        for key in sorted(check_golden.REQUIRED_ROOT_KEYS):
+            with self.subTest(missing=key):
+                data = load()
+                del data[key]
+                self.assert_rejected(data, f"dataset missing {key}")
+
+
+class CaseContentTest(unittest.TestCase):
+    def test_volleyball_case_covers_win_by_two_boundary(self):
+        case = next(c for c in load()["cases"] if c["id"] == "GS-SCO-006")
+        # Replay the hand-computed expectation independently of any app.
+        score = {"A": 0, "B": 0}
+        history = []
+        winner = None
+        rejected = []
+        for index, step in enumerate(case["steps"]):
+            for _ in range(step.get("repeat", 1)):
+                if step["action"] == "undo":
+                    team = history.pop()
+                    score[team] -= 1
+                    continue
+                if winner is not None:
+                    rejected.append(index)
+                    continue
+                team = step["inputs"]["team"]
+                score[team] += 1
+                history.append(team)
+                other = score["B" if team == "A" else "A"]
+                if score[team] >= 25 and score[team] - other >= 2:
+                    winner = team
+        expected = {a["name"]: a["equals"] for a in case["assertions"] if a["type"] == "state_value"}
+        self.assertEqual(expected, {"scoreA": score["A"], "scoreB": score["B"], "winner": winner})
+        self.assertEqual(
+            [a["step"] for a in case["assertions"] if a["type"] == "step_rejected"], rejected
+        )
+        # The boundary itself is exercised: some point was scored at 24-24 or later.
+        self.assertGreaterEqual(min(score.values()), 24)
+        self.assertEqual(abs(score["A"] - score["B"]), 2)
+        self.assertGreater(max(score.values()), 25)
 
 
 if __name__ == "__main__":

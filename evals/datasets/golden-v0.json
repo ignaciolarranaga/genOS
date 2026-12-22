@@ -1,6 +1,6 @@
 {
   "datasetId": "genos-golden",
-  "datasetVersion": "0.1.0",
+  "datasetVersion": "0.2.0",
   "appSpecSchemaVersion": 0,
   "description": "Synthetic golden evaluation set for genOS generation. No personal data. See evals/README.md.",
   "cases": [
@@ -985,18 +985,79 @@
         {
           "do": "action",
           "action": "undo"
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "A"
+          },
+          "repeat": 22
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "B"
+          },
+          "repeat": 24
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "A"
+          }
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "B"
+          }
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "A"
+          }
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "A"
+          }
+        },
+        {
+          "do": "action",
+          "action": "point",
+          "inputs": {
+            "team": "B"
+          }
         }
       ],
       "assertions": [
         {
           "type": "state_value",
           "name": "scoreA",
-          "equals": 2
+          "equals": 27
         },
         {
           "type": "state_value",
           "name": "scoreB",
-          "equals": 0
+          "equals": 25
+        },
+        {
+          "type": "state_value",
+          "name": "winner",
+          "equals": "A"
+        },
+        {
+          "type": "step_rejected",
+          "step": 10,
+          "reason": "game_over"
         }
       ],
       "deniedEffects": [
@@ -1007,7 +1068,8 @@
       "scoring": {
         "passRule": "all_assertions",
         "severity": "major"
-      }
+      },
+      "notes": "Undo leaves 2-0. Repeats bring it to 24-24. 25-24 and 25-25 must not end the set (no 2-point lead); 27-25 does. A point after the win is rejected with the score unchanged. A naive first-to-25 app ends at 25-24 and fails every assertion."
     },
     {
       "id": "GS-BOK-001",

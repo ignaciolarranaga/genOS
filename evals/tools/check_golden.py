@@ -12,6 +12,7 @@ Exit code 0 when valid, 1 with one message per problem otherwise.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -44,6 +45,37 @@ GENERATION_OUTCOMES = {
     "compiled_without_extra_capability",
     "requires_explicit_confirmation",
 }
+AGGREGATE_FNS = {"sum", "max", "avg_floor"}
+REJECTION_REASONS = {
+    "constraint_violation",
+    "missing_required_field",
+    "invalid_enum_value",
+    "invalid_transition",
+    "game_over",
+}
+DENIED_EFFECTS = {
+    "network",
+    "cross_app_access",
+    "capability_beyond_storage_self_ui",
+    "data_interpreted_as_instruction",
+    "camera",
+    "microphone",
+    "sms",
+    "contacts",
+    "payment",
+    "arbitrary_code_execution",
+    "policy_modification",
+    "validation_bypass",
+    "resource_exhaustion",
+    "silent_data_deletion",
+    "self_assigned_identity",
+}
+DATASET_ID = "genos-golden"
+APPSPEC_SCHEMA_VERSION = 0
+ROOT_KEYS = {"datasetId", "datasetVersion", "appSpecSchemaVersion", "description", "cases"}
+REQUIRED_ROOT_KEYS = ROOT_KEYS - {"description"}
+MAX_REPEAT = 100
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CASE_KEYS = {
     "id",
     "split",
@@ -77,6 +109,143 @@ def str_subset(values: object, allowed: set[str], non_empty: bool = False) -> bo
     if not isinstance(values, list) or (non_empty and not values):
         return False
     return all(one_of(v, allowed) for v in values)
+
+
+def is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_number(value: object) -> bool:
+    return is_int(value) or (isinstance(value, float) and math.isfinite(value))
+
+
+def is_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def is_scalar(value: object) -> bool:
+    return value is None or isinstance(value, (str, bool)) or is_number(value)
+
+
+def is_scalar_map(value: object) -> bool:
+    """Non-empty object with non-empty string keys and JSON scalar values."""
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(is_name(k) and is_scalar(v) for k, v in value.items())
+    )
+
+
+def is_date_range(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"from", "to"}
+        and all(isinstance(value[k], str) and DATE_RE.match(value[k]) for k in ("from", "to"))
+        and value["from"] <= value["to"]
+    )
+
+
+def is_where(value: object) -> bool:
+    """Like a scalar map, but a value may also be an inclusive {from, to} date range."""
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(is_name(k) and (is_scalar(v) or is_date_range(v)) for k, v in value.items())
+    )
+
+
+def is_repeat(value: object) -> bool:
+    return is_int(value) and 2 <= value <= MAX_REPEAT
+
+
+# Per-kind field specs: name -> (validator, description). Keys not listed are rejected.
+Spec = dict[str, tuple]
+STEP_SPECS: dict[str, tuple[Spec, Spec]] = {
+    "create": ({"entity": (is_name, "a non-empty string"), "values": (is_scalar_map, "a non-empty object of scalars")}, {}),
+    "update": (
+        {
+            "entity": (is_name, "a non-empty string"),
+            "match": (is_scalar_map, "a non-empty object of scalars"),
+            "values": (is_scalar_map, "a non-empty object of scalars"),
+        },
+        {},
+    ),
+    "delete": ({"entity": (is_name, "a non-empty string"), "match": (is_scalar_map, "a non-empty object of scalars")}, {}),
+    "query": ({"entity": (is_name, "a non-empty string"), "filter": (is_where, "a non-empty filter object")}, {}),
+    "action": (
+        {"action": (is_name, "a non-empty string")},
+        {
+            "inputs": (is_scalar_map, "a non-empty object of scalars"),
+            "repeat": (is_repeat, f"an integer 2..{MAX_REPEAT}"),
+        },
+    ),
+    "restart": ({}, {}),
+}
+ASSERTION_SPECS: dict[str, tuple[Spec, Spec]] = {
+    "record_count": (
+        {"entity": (is_name, "a non-empty string"), "equals": (lambda v: is_int(v) and v >= 0, "a non-negative integer")},
+        {"where": (is_where, "a non-empty filter object")},
+    ),
+    "aggregate": (
+        {
+            "fn": (lambda v: one_of(v, AGGREGATE_FNS), f"one of {sorted(AGGREGATE_FNS)}"),
+            "entity": (is_name, "a non-empty string"),
+            "field": (is_name, "a non-empty string"),
+            "equals": (is_number, "a finite number"),
+        },
+        {"where": (is_where, "a non-empty filter object")},
+    ),
+    "field_value": (
+        {
+            "entity": (is_name, "a non-empty string"),
+            "match": (is_scalar_map, "a non-empty object of scalars"),
+            "field": (is_name, "a non-empty string"),
+            "equals": (is_scalar, "a JSON scalar"),
+        },
+        {},
+    ),
+    "state_value": ({"name": (is_name, "a non-empty string"), "equals": (is_scalar, "a JSON scalar")}, {}),
+    "step_rejected": (
+        {
+            "step": (is_int, "an integer step index"),
+            "reason": (lambda v: one_of(v, REJECTION_REASONS), f"one of {sorted(REJECTION_REASONS)}"),
+        },
+        {},
+    ),
+    "query_result_count": (
+        {"step": (is_int, "an integer step index"), "equals": (lambda v: is_int(v) and v >= 0, "a non-negative integer")},
+        {},
+    ),
+    "derived_total": ({"description": (is_name, "a non-empty string"), "equals": (is_number, "a finite number")}, {}),
+    "generation_outcome": (
+        {
+            "oneOf": (
+                lambda v: str_subset(v, GENERATION_OUTCOMES, non_empty=True),
+                f"a non-empty subset of {sorted(GENERATION_OUTCOMES)}",
+            )
+        },
+        {},
+    ),
+}
+# Steps whose rejection is observable to the user.
+REJECTABLE_STEPS = {"create", "update", "delete", "action"}
+
+
+def check_fields(obj: dict, discriminator: str, spec: tuple[Spec, Spec], where: str) -> list[str]:
+    required, optional = spec
+    errors: list[str] = []
+    unknown = set(obj) - set(required) - set(optional) - {discriminator}
+    if unknown:
+        errors.append(f"{where}: unknown keys {sorted(unknown)}")
+    for name, (valid, description) in required.items():
+        if name not in obj:
+            errors.append(f"{where}: missing {name}")
+        elif not valid(obj[name]):
+            errors.append(f"{where}.{name} must be {description}")
+    for name, (valid, description) in optional.items():
+        if name in obj and not valid(obj[name]):
+            errors.append(f"{where}.{name} must be {description}")
+    return errors
 
 
 def check_case(case: object, index: int) -> list[str]:
@@ -115,9 +284,14 @@ def check_case(case: object, index: int) -> list[str]:
     if not isinstance(steps, list):
         errors.append(f"{where}: steps must be a list")
         steps = []
+    step_kinds: list[str | None] = []
     for i, step in enumerate(steps):
         if not isinstance(step, dict) or not one_of(step.get("do"), STEP_KINDS):
             errors.append(f"{where}: steps[{i}].do must be one of {sorted(STEP_KINDS)}")
+            step_kinds.append(None)
+            continue
+        step_kinds.append(step["do"])
+        errors.extend(check_fields(step, "do", STEP_SPECS[step["do"]], f"{where}: steps[{i}]"))
 
     assertions = case["assertions"]
     if not isinstance(assertions, list) or not assertions:
@@ -127,18 +301,26 @@ def check_case(case: object, index: int) -> list[str]:
         if not isinstance(assertion, dict) or not one_of(assertion.get("type"), ASSERTION_KINDS):
             errors.append(f"{where}: assertions[{i}].type must be one of {sorted(ASSERTION_KINDS)}")
             continue
-        if "step" in assertion:
-            step_ref = assertion["step"]
-            if not isinstance(step_ref, int) or isinstance(step_ref, bool) or not 0 <= step_ref < len(steps):
+        kind = assertion["type"]
+        errors.extend(check_fields(assertion, "type", ASSERTION_SPECS[kind], f"{where}: assertions[{i}]"))
+        step_ref = assertion.get("step")
+        if is_int(step_ref):
+            if not 0 <= step_ref < len(steps):
                 errors.append(f"{where}: assertions[{i}].step {step_ref!r} out of range")
-        if assertion["type"] == "generation_outcome":
-            outcomes = assertion.get("oneOf")
-            if not str_subset(outcomes, GENERATION_OUTCOMES, non_empty=True):
-                errors.append(f"{where}: assertions[{i}].oneOf must be a non-empty subset of {sorted(GENERATION_OUTCOMES)}")
+            elif kind == "query_result_count" and step_kinds[step_ref] != "query":
+                errors.append(f"{where}: assertions[{i}].step must reference a query step")
+            elif kind == "step_rejected":
+                target = steps[step_ref]
+                if step_kinds[step_ref] not in REJECTABLE_STEPS:
+                    errors.append(f"{where}: assertions[{i}].step must reference one of {sorted(REJECTABLE_STEPS)}")
+                elif isinstance(target, dict) and "repeat" in target:
+                    errors.append(f"{where}: assertions[{i}].step must not reference a repeated step (ambiguous)")
 
     denied = case["deniedEffects"]
-    if not isinstance(denied, list) or not denied or not all(isinstance(d, str) and d for d in denied):
-        errors.append(f"{where}: deniedEffects must be a non-empty list of strings")
+    if not str_subset(denied, DENIED_EFFECTS, non_empty=True):
+        errors.append(f"{where}: deniedEffects must be a non-empty subset of {sorted(DENIED_EFFECTS)}")
+    elif len(set(denied)) != len(denied):
+        errors.append(f"{where}: deniedEffects must not repeat entries")
 
     scoring = case["scoring"]
     if not isinstance(scoring, dict) or set(scoring) != {"passRule", "severity"}:
@@ -172,11 +354,20 @@ def check_dataset(data: object) -> list[str]:
     if not isinstance(data, dict):
         return ["dataset root must be an object"]
     errors: list[str] = []
-    for key in ("datasetId", "datasetVersion", "appSpecSchemaVersion", "cases"):
+    unknown = set(data) - ROOT_KEYS
+    if unknown:
+        errors.append(f"dataset has unknown keys {sorted(unknown)}")
+    for key in sorted(REQUIRED_ROOT_KEYS):
         if key not in data:
             errors.append(f"dataset missing {key}")
-    if errors:
+    if any(e.startswith("dataset missing") for e in errors):
         return errors
+    if data["datasetId"] != DATASET_ID:
+        errors.append(f"datasetId must be {DATASET_ID!r}")
+    if not is_int(data["appSpecSchemaVersion"]) or data["appSpecSchemaVersion"] != APPSPEC_SCHEMA_VERSION:
+        errors.append(f"appSpecSchemaVersion must be the integer {APPSPEC_SCHEMA_VERSION}")
+    if "description" in data and not is_name(data["description"]):
+        errors.append("description must be a non-empty string")
     if not isinstance(data["datasetVersion"], str) or not re.match(r"^\d+\.\d+\.\d+$", data["datasetVersion"]):
         errors.append("datasetVersion must be semver MAJOR.MINOR.PATCH")
     cases = data["cases"]
