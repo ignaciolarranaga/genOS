@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "genos-app-spec"
 version = "0.0.0"
+
+[[package]]
+name = "genos-inference"
+version = "0.0.0"
