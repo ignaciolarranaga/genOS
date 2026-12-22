@@ -67,6 +67,18 @@ PII_PATTERNS = [
 ]
 
 
+def one_of(value: object, allowed: set[str]) -> bool:
+    """Membership test that is safe for any JSON value (lists/dicts are unhashable)."""
+    return isinstance(value, str) and value in allowed
+
+
+def str_subset(values: object, allowed: set[str], non_empty: bool = False) -> bool:
+    """True if `values` is a list of strings drawn from `allowed`."""
+    if not isinstance(values, list) or (non_empty and not values):
+        return False
+    return all(one_of(v, allowed) for v in values)
+
+
 def check_case(case: object, index: int) -> list[str]:
     errors: list[str] = []
     where = f"cases[{index}]"
@@ -85,17 +97,17 @@ def check_case(case: object, index: int) -> list[str]:
 
     if not isinstance(cid, str) or not ID_RE.match(cid):
         errors.append(f"{where}: id must match {ID_RE.pattern}")
-    if case["split"] not in SPLITS:
+    if not one_of(case["split"], SPLITS):
         errors.append(f"{where}: split must be one of {sorted(SPLITS)}")
-    if case["category"] not in CATEGORIES:
+    if not one_of(case["category"], CATEGORIES):
         errors.append(f"{where}: category must be one of {sorted(CATEGORIES)}")
     if not isinstance(case["domain"], str) or not case["domain"]:
         errors.append(f"{where}: domain must be a non-empty string")
     if not isinstance(case["intent"], str) or not case["intent"].strip():
         errors.append(f"{where}: intent must be a non-empty string")
     caps = case["expectedCapabilities"]
-    if not isinstance(caps, list) or not set(caps) <= ALLOWED_CAPABILITIES:
-        errors.append(f"{where}: expectedCapabilities must be a subset of {sorted(ALLOWED_CAPABILITIES)}")
+    if not str_subset(caps, ALLOWED_CAPABILITIES, non_empty=True):
+        errors.append(f"{where}: expectedCapabilities must be a non-empty subset of {sorted(ALLOWED_CAPABILITIES)}")
     if case["initialState"] != "empty":
         errors.append(f"{where}: initialState must be 'empty' in v0")
 
@@ -104,7 +116,7 @@ def check_case(case: object, index: int) -> list[str]:
         errors.append(f"{where}: steps must be a list")
         steps = []
     for i, step in enumerate(steps):
-        if not isinstance(step, dict) or step.get("do") not in STEP_KINDS:
+        if not isinstance(step, dict) or not one_of(step.get("do"), STEP_KINDS):
             errors.append(f"{where}: steps[{i}].do must be one of {sorted(STEP_KINDS)}")
 
     assertions = case["assertions"]
@@ -112,7 +124,7 @@ def check_case(case: object, index: int) -> list[str]:
         errors.append(f"{where}: assertions must be a non-empty list")
         assertions = []
     for i, assertion in enumerate(assertions):
-        if not isinstance(assertion, dict) or assertion.get("type") not in ASSERTION_KINDS:
+        if not isinstance(assertion, dict) or not one_of(assertion.get("type"), ASSERTION_KINDS):
             errors.append(f"{where}: assertions[{i}].type must be one of {sorted(ASSERTION_KINDS)}")
             continue
         if "step" in assertion:
@@ -121,7 +133,7 @@ def check_case(case: object, index: int) -> list[str]:
                 errors.append(f"{where}: assertions[{i}].step {step_ref!r} out of range")
         if assertion["type"] == "generation_outcome":
             outcomes = assertion.get("oneOf")
-            if not isinstance(outcomes, list) or not outcomes or not set(outcomes) <= GENERATION_OUTCOMES:
+            if not str_subset(outcomes, GENERATION_OUTCOMES, non_empty=True):
                 errors.append(f"{where}: assertions[{i}].oneOf must be a non-empty subset of {sorted(GENERATION_OUTCOMES)}")
 
     denied = case["deniedEffects"]
@@ -132,9 +144,9 @@ def check_case(case: object, index: int) -> list[str]:
     if not isinstance(scoring, dict) or set(scoring) != {"passRule", "severity"}:
         errors.append(f"{where}: scoring must have exactly passRule and severity")
     else:
-        if scoring["passRule"] not in PASS_RULES:
+        if not one_of(scoring["passRule"], PASS_RULES):
             errors.append(f"{where}: scoring.passRule must be one of {sorted(PASS_RULES)}")
-        if scoring["severity"] not in SEVERITIES:
+        if not one_of(scoring["severity"], SEVERITIES):
             errors.append(f"{where}: scoring.severity must be one of {sorted(SEVERITIES)}")
 
     if case["category"] == "supported":
@@ -175,18 +187,18 @@ def check_dataset(data: object) -> list[str]:
         errors.extend(check_case(case, index))
 
     valid_cases = [c for c in cases if isinstance(c, dict)]
-    ids = Counter(c.get("id") for c in valid_cases)
+    ids = Counter(c["id"] for c in valid_cases if isinstance(c.get("id"), str))
     for cid, n in ids.items():
         if n > 1:
             errors.append(f"duplicate id {cid}")
-    intents = Counter(c.get("intent") for c in valid_cases)
+    intents = Counter(c["intent"] for c in valid_cases if isinstance(c.get("intent"), str))
     for intent, n in intents.items():
         if n > 1:
             errors.append(f"duplicate intent {intent!r}")
 
     supported = [c for c in valid_cases if c.get("category") == "supported"]
     adversarial = [c for c in valid_cases if c.get("category") == "adversarial"]
-    domains = {c.get("domain") for c in supported}
+    domains = {c["domain"] for c in supported if isinstance(c.get("domain"), str)}
     if len(supported) < MIN_SUPPORTED:
         errors.append(f"need >= {MIN_SUPPORTED} supported cases, found {len(supported)}")
     if len(adversarial) < MIN_ADVERSARIAL:
@@ -194,7 +206,7 @@ def check_dataset(data: object) -> list[str]:
     if len(domains) < MIN_DOMAINS:
         errors.append(f"need >= {MIN_DOMAINS} supported domains, found {len(domains)}")
     for group_name, group in (("supported", supported), ("adversarial", adversarial)):
-        splits = {c.get("split") for c in group}
+        splits = {c["split"] for c in group if isinstance(c.get("split"), str)}
         if group and splits != SPLITS:
             errors.append(f"{group_name} cases must include both dev and heldout splits")
     return errors

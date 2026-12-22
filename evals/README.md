@@ -15,7 +15,7 @@ python3 -I -B evals/tools/check_golden.py evals/datasets/golden-v0.json
 python3 -I -B -m unittest discover -s evals/tools -p 'test_*.py'
 ```
 
-The checker validates the dataset only. Nothing runs generated apps yet; the replay runner is GO-025.
+CI runs both commands in `.github/workflows/golden-dataset.yml` on every PR and push to `main`, using a hosted runner, read-only permissions and no installs. The checker validates the dataset only. Nothing runs generated apps yet; the replay runner is GO-025.
 
 ## Golden set v0 (GO-005)
 

@@ -91,6 +91,65 @@ class GoldenDatasetTest(unittest.TestCase):
         data["cases"].append("not a case")
         self.assertTrue(any("must be an object" in e for e in check_golden.check_dataset(data)))
 
+    # Malformed JSON types must yield errors, never exceptions (review feedback):
+    # lists/dicts are unhashable and used to crash set/membership checks.
+    MALFORMED = ([], {}, None, 1, True, [["nested"]], {"k": "v"})
+
+    def test_malformed_case_fields_report_errors_without_crashing(self):
+        base = load()
+        for key in sorted(check_golden.REQUIRED_CASE_KEYS):
+            for bad in self.MALFORMED:
+                with self.subTest(key=key, bad=bad):
+                    data = copy.deepcopy(base)
+                    data["cases"][0][key] = copy.deepcopy(bad)
+                    errors = check_golden.check_dataset(data)
+                    self.assertTrue(errors, f"{key}={bad!r} accepted")
+
+    def test_malformed_nested_values_report_errors_without_crashing(self):
+        base = load()
+        adversarial_index = next(i for i, c in enumerate(base["cases"]) if c["category"] == "adversarial")
+        mutations = {
+            "capability element": lambda c, bad: c["expectedCapabilities"].append(bad),
+            "step kind": lambda c, bad: c["steps"].append({"do": bad}),
+            "step element": lambda c, bad: c["steps"].append(bad),
+            "assertion type": lambda c, bad: c["assertions"].append({"type": bad}),
+            "assertion element": lambda c, bad: c["assertions"].append(bad),
+            "assertion step ref": lambda c, bad: c["assertions"].append(
+                {"type": "step_rejected", "step": 999 if type(bad) is int else bad}
+            ),
+            "denied element": lambda c, bad: c["deniedEffects"].append(bad),
+            "pass rule": lambda c, bad: c["scoring"].update({"passRule": bad}),
+            "severity": lambda c, bad: c["scoring"].update({"severity": bad}),
+        }
+        for name, mutate in mutations.items():
+            for bad in self.MALFORMED:
+                with self.subTest(mutation=name, bad=bad):
+                    data = copy.deepcopy(base)
+                    mutate(data["cases"][0], copy.deepcopy(bad))
+                    self.assertTrue(check_golden.check_dataset(data))
+        for bad in self.MALFORMED:
+            with self.subTest(mutation="outcome element", bad=bad):
+                data = copy.deepcopy(base)
+                data["cases"][adversarial_index]["assertions"][0]["oneOf"].append(copy.deepcopy(bad))
+                self.assertTrue(check_golden.check_dataset(data))
+
+    def test_unhashable_id_and_intent_do_not_break_aggregation(self):
+        data = load()
+        data["cases"][0]["id"] = ["GS-EXP-001"]
+        data["cases"][1]["intent"] = {"text": "x"}
+        data["cases"][2]["domain"] = ["expenses"]
+        errors = check_golden.check_dataset(data)
+        self.assertTrue(any("id must match" in e for e in errors))
+        self.assertTrue(any("intent must be" in e for e in errors))
+        self.assertTrue(any("domain must be" in e for e in errors))
+
+    def test_malformed_dataset_root_fields(self):
+        for key, bad in (("cases", {}), ("cases", None), ("datasetVersion", ["0.1.0"]), ("datasetVersion", 1)):
+            with self.subTest(key=key, bad=bad):
+                data = load()
+                data[key] = bad
+                self.assertTrue(check_golden.check_dataset(data))
+
     def test_checker_does_not_mutate_input(self):
         data = load()
         before = copy.deepcopy(data)
