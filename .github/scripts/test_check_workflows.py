@@ -1,0 +1,120 @@
+"""Unit tests for check_workflows.py (standard library only).
+
+Run: python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py'
+"""
+
+import pathlib
+import sys
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import check_workflows  # noqa: E402
+
+PIN = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+
+GOOD = f"""name: ok
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: {PIN} # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test
+        run: |
+          echo "hello"
+"""
+
+
+def errors_for(text):
+    return check_workflows.check_text("wf.yml", text)
+
+
+class WorkflowPolicyTest(unittest.TestCase):
+    def assert_rejected(self, text, fragment):
+        errors = errors_for(text)
+        self.assertTrue(any(fragment in e for e in errors), f"expected {fragment!r} in {errors}")
+
+    def test_good_workflow_passes(self):
+        self.assertEqual(errors_for(GOOD), [])
+
+    def test_repository_workflows_pass(self):
+        workflows = HERE.parent / "workflows"
+        for path in sorted(workflows.glob("*.yml")):
+            with self.subTest(path=path.name):
+                self.assertEqual(check_workflows.check_text(path.name, path.read_text(encoding="utf-8")), [])
+
+    def test_tag_pinned_action_rejected(self):
+        self.assert_rejected(GOOD.replace(PIN, "actions/checkout@v4"), "full 40-char commit SHA")
+
+    def test_short_sha_rejected(self):
+        self.assert_rejected(GOOD.replace(PIN, "actions/checkout@11bd719"), "full 40-char commit SHA")
+
+    def test_docker_action_rejected(self):
+        self.assert_rejected(GOOD.replace(PIN, "docker://alpine:3"), "docker://")
+
+    def test_pull_request_target_rejected(self):
+        self.assert_rejected(GOOD.replace("  pull_request:\n", "  pull_request_target:\n"), "pull_request_target")
+
+    def test_inline_pull_request_target_rejected(self):
+        text = GOOD.replace("on:\n  pull_request:\n  push:\n    branches: [main]\n", "on: [push, pull_request_target]\n")
+        self.assert_rejected(text, "pull_request_target")
+
+    def test_workflow_run_rejected(self):
+        self.assert_rejected(GOOD.replace("  push:\n", "  workflow_run:\n"), "workflow_run")
+
+    def test_missing_permissions_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read\n", ""), "top-level 'permissions:'")
+
+    def test_write_permission_rejected(self):
+        self.assert_rejected(GOOD.replace("contents: read", "contents: write"), "write permission")
+
+    def test_write_all_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", "permissions: write-all"), "write permission")
+
+    def test_self_hosted_rejected(self):
+        self.assert_rejected(GOOD.replace("ubuntu-latest", "[self-hosted, linux]"), "self-hosted")
+
+    def test_secret_reference_rejected(self):
+        text = GOOD.replace('echo "hello"', 'echo "${{ secrets.DEPLOY_KEY }}"')
+        self.assert_rejected(text, "secrets")
+
+    def test_persist_credentials_required(self):
+        self.assert_rejected(GOOD.replace("        with:\n          persist-credentials: false\n", ""), "persist-credentials")
+
+    def test_timeout_required(self):
+        self.assert_rejected(GOOD.replace("    timeout-minutes: 10\n", ""), "timeout-minutes")
+
+    def test_untrusted_context_in_block_run_rejected(self):
+        text = GOOD.replace('echo "hello"', 'echo "${{ github.event.pull_request.title }}"')
+        self.assert_rejected(text, "untrusted github context")
+
+    def test_untrusted_context_in_inline_run_rejected(self):
+        text = GOOD.replace('        run: |\n          echo "hello"\n', "        run: echo ${{ github.head_ref }}\n")
+        self.assert_rejected(text, "untrusted github context")
+
+    def test_untrusted_context_via_env_allowed(self):
+        text = GOOD.replace(
+            '        run: |\n          echo "hello"\n',
+            '        env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: |\n          echo "$TITLE"\n',
+        )
+        self.assertEqual(errors_for(text), [])
+
+    def test_local_action_allowed(self):
+        text = GOOD.replace(f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n",
+                            f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n"
+                            "      - uses: ./.github/actions/local\n")
+        self.assertEqual(errors_for(text), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

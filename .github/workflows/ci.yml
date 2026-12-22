@@ -23,6 +23,12 @@ jobs:
           for file in README.md AGENTS.md ROADMAP.md ARCHITECTURE.md BACKLOG.md SECURITY.md CONTRIBUTING.md docs/APP_SPEC.md docs/EVALS.md docs/PR_REVIEW.md LICENSE; do
             test -s "$file"
           done
+      - name: Workflow security policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B .github/scripts/check_workflows.py .github/workflows
+          python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Rust format, lint and test
         if: ${{ hashFiles('Cargo.toml') != '' }}
         shell: bash
