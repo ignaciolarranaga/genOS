@@ -4,16 +4,24 @@ No model, engine, network or third-party package is needed:
     python3 -I -B -m unittest discover -s tools/inference-bench -p 'test_*.py'
 """
 
+import contextlib
+import io
 import json
+import os
 import pathlib
+import stat
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import bench  # noqa: E402
+import check_references  # noqa: E402
+import summarize  # noqa: E402
 import make_generation_schema as mgs  # noqa: E402
 
 STDERR_SAMPLE = """
@@ -59,6 +67,20 @@ class ExtractJsonTest(unittest.TestCase):
         self.assertEqual(bench.extract_json('Here you go: {"a": 1}'), (None, False))
         self.assertEqual(bench.extract_json('{"a": '), (None, False))
 
+    def test_non_finite_numbers_rejected(self):
+        for text in ('{"a": NaN}', '{"a": Infinity}', '[-Infinity]', '{"a": 1e999}', '-1e400'):
+            with self.subTest(text=text):
+                self.assertEqual(bench.extract_json(text), (None, False))
+        self.assertEqual(bench.extract_json('{"a": 1.5e3}'), ({"a": 1500.0}, True))
+
+    def test_duplicate_keys_rejected_at_any_depth(self):
+        for text in ('{"a": 1, "a": 2}', '{"x": {"id": "p", "id": "q"}}', '[{"k": 1, "k": 1}]'):
+            with self.subTest(text=text):
+                self.assertEqual(bench.extract_json(text), (None, False))
+
+    def test_two_values_rejected(self):
+        self.assertEqual(bench.extract_json('{"a": 1}\n{"a": 2}'), (None, False))
+
 
 class ChatPromptTest(unittest.TestCase):
     def test_user_text_stays_in_user_turn(self):
@@ -85,14 +107,54 @@ class Sha256Test(unittest.TestCase):
 
 class GenerationProfileTest(unittest.TestCase):
     def test_true_subschemas_become_empty(self):
-        self.assertEqual(mgs.replace_true({"a": True, "b": [{"c": True}]}), {"a": {}, "b": [{"c": {}}]})
+        schema = {"properties": {"a": True}, "items": True, "oneOf": [True, {"not": True}]}
+        self.assertEqual(
+            mgs.normalize(schema), {"properties": {"a": {}}, "items": {}, "oneOf": [{}, {"not": {}}]}
+        )
 
-    def test_false_and_non_schema_booleans_untouched(self):
-        self.assertEqual(mgs.replace_true({"a": False}), {"a": False})
+    def test_true_valued_data_keywords_untouched(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "confirm": {"const": True},
+                "tags": {"type": "array", "uniqueItems": True, "items": {"enum": [True, False]}},
+                "flag": {"type": "boolean", "default": True},
+            },
+        }
+        self.assertEqual(mgs.normalize(schema), schema)
+        self.assertEqual(mgs.make_profile(schema), schema)
+
+    def test_additional_properties_false_kept_other_false_rejected(self):
+        self.assertEqual(mgs.normalize({"additionalProperties": False}), {"additionalProperties": False})
+        for schema in ({"items": False}, {"properties": {"a": False}}, False):
+            with self.subTest(schema=schema), self.assertRaises(mgs.Unsupported):
+                mgs.normalize(schema)
+
+    def test_unsupported_keywords_rejected(self):
+        for schema in (
+            {"if": {}, "then": {}},
+            {"dependentRequired": {"a": ["b"]}},
+            {"properties": {"a": {"format": "email"}}},
+            {"$dynamicRef": "#x"},
+            {"oneOf": []},
+            {"properties": []},
+            {"items": 3},
+        ):
+            with self.subTest(schema=schema), self.assertRaises(mgs.Unsupported):
+                mgs.normalize(schema)
 
     def test_bounds_are_capped_not_raised(self):
-        capped = mgs.cap_bounds({"maxItems": 1000, "x": {"maxLength": 4096, "maxProperties": 3}}, 8, 60)
-        self.assertEqual(capped, {"maxItems": 8, "x": {"maxLength": 60, "maxProperties": 3}})
+        capped = mgs.cap_bounds({"maxItems": 1000, "properties": {"x": {"maxLength": 4096, "maxProperties": 3}}}, 8, 60)
+        self.assertEqual(capped, {"maxItems": 8, "properties": {"x": {"maxLength": 60, "maxProperties": 3}}})
+
+    def test_bounds_inside_data_are_not_capped(self):
+        schema = {"properties": {"maxItems": {"const": 1000}}, "enum": [{"maxLength": 4096}]}
+        self.assertEqual(mgs.cap_bounds(schema, 8, 60), schema)
+
+    def test_cap_below_minimum_rejected(self):
+        for schema in ({"minItems": 9, "maxItems": 20}, {"properties": {"s": {"minLength": 61}}}):
+            with self.subTest(schema=schema), self.assertRaises(mgs.Unsupported):
+                mgs.cap_bounds(schema, 8, 60)
 
     def test_parent_required_and_properties_pushed_into_branches(self):
         schema = {
@@ -108,22 +170,322 @@ class GenerationProfileTest(unittest.TestCase):
         a, b = out["oneOf"]
         self.assertEqual(a["required"], ["id", "op", "x"])
         self.assertEqual(a["properties"]["id"], {"type": "string"})  # placeholder keeps parent definition
-        self.assertEqual(a["properties"]["op"], {"const": "a"})      # branch override wins
+        self.assertEqual(a["properties"]["op"], {"const": "a"})      # const ∈ enum: exact intersection
         self.assertEqual(b["required"], ["id", "op"])
         self.assertEqual(b["properties"]["id"], {"type": "string"})
 
+    def test_conflicting_parent_and_branch_constraints_are_intersected(self):
+        def one(parent, branch):
+            schema = {"properties": {"p": parent}, "oneOf": [{"properties": {"p": branch}}]}
+            return mgs.push_into_one_of(schema)["oneOf"][0]["properties"]["p"]
+
+        self.assertEqual(one({"enum": ["a", "b", "c"]}, {"enum": ["c", "b", "z"]}), {"enum": ["c", "b"]})
+        self.assertEqual(one({"type": "string"}, {"maxLength": 5}), {"type": "string", "maxLength": 5})
+        self.assertEqual(one({"type": "string"}, {"type": "string"}), {"type": "string"})
+        # The branch must not replace (widen) the parent: both constraints survive.
+        self.assertEqual(one({"type": "integer", "maximum": 10}, {"minimum": 0}),
+                         {"type": "integer", "maximum": 10, "minimum": 0})
+
+    def test_unsatisfiable_or_non_mergeable_conflicts_rejected(self):
+        for parent, branch in (
+            ({"type": "string"}, {"type": "integer"}),
+            ({"enum": ["a"]}, {"const": "z"}),
+            ({"enum": ["a"]}, {"enum": ["b"]}),
+            ({"maximum": 10}, {"maximum": 5}),
+            ({"$ref": "#/$defs/x"}, {"const": "a"}),
+            ({"properties": {"k": {}}}, {"type": "object"}),
+        ):
+            schema = {"properties": {"p": parent}, "oneOf": [{"properties": {"p": branch}}]}
+            with self.subTest(parent=parent, branch=branch), self.assertRaises(mgs.Unsupported):
+                mgs.push_into_one_of(schema)
+
+    def test_parent_keywords_that_cannot_be_pushed_down_rejected(self):
+        schema = {"properties": {"a": {}}, "additionalProperties": False, "oneOf": [{"properties": {}}]}
+        with self.assertRaises(mgs.Unsupported):
+            mgs.push_into_one_of(schema)
+
     def test_input_is_not_mutated(self):
-        schema = {"required": ["id"], "properties": {"id": {}}, "oneOf": [{"properties": {}}]}
+        schema = {"required": ["id"], "properties": {"id": True}, "oneOf": [{"properties": {"id": True}}],
+                  "maxItems": 100}
         before = json.dumps(schema, sort_keys=True)
-        mgs.push_into_one_of(schema)
+        mgs.make_profile(schema)
         self.assertEqual(json.dumps(schema, sort_keys=True), before)
 
-    def test_cli_round_trip(self):
+    def test_stages_reproduce_report_variants(self):
+        schema = {"properties": {"a": True}, "maxItems": 100, "required": ["a"], "oneOf": [{"properties": {}}]}
+        self.assertEqual(mgs.make_profile(schema, through="true")["maxItems"], 100)
+        self.assertIn("required", mgs.make_profile(schema, through="caps"))
+        self.assertEqual(mgs.make_profile(schema, through="caps")["maxItems"], 8)
+        self.assertNotIn("required", mgs.make_profile(schema, through="oneof"))
+
+    def test_cli_round_trip_and_unsupported_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = pathlib.Path(tmp, "s.json"), pathlib.Path(tmp, "o.json")
             src.write_text(json.dumps({"type": "array", "maxItems": 999, "items": True}))
             self.assertEqual(mgs.main(["x", str(src), str(dst)]), 0)
             self.assertEqual(json.loads(dst.read_text()), {"type": "array", "maxItems": 8, "items": {}})
+            src.write_text(json.dumps({"if": True}))
+            dst.unlink()
+            self.assertEqual(mgs.main(["x", str(src), str(dst)]), 1)
+            self.assertFalse(dst.exists())
+
+
+FAKE_ENGINE = textwrap.dedent("""\
+    import os, subprocess, sys, time
+    mode = __MODE__
+    args = sys.argv[1:]
+    if mode == "ok":
+        sys.stdout.write('{"schemaVersion": 0}')
+        sys.stderr.write("common_perf_print:        eval time =  10.00 ms /   12 runs\\n")
+    elif mode == "grammar_fail":
+        sys.stderr.write("parse: error parsing grammar\\nfailed to parse grammar\\n")
+        sys.stdout.write('{"schemaVersion": 0}')
+    elif mode == "convert_fail":
+        sys.stderr.write("error: JSON schema conversion failed\\n")
+        sys.exit(1)
+    elif mode == "fenced":
+        sys.stdout.write('```json\\n{}\\n```')
+    elif mode == "length":
+        sys.stdout.write('{"a": ')
+        sys.stderr.write("common_perf_print:        eval time =  10.00 ms /   {n} runs\\n".format(n=args[args.index("-n") + 1]))
+    elif mode == "sleep":
+        time.sleep(60)
+    elif mode == "flood":
+        while True:
+            sys.stdout.write("x" * 65536)
+            sys.stdout.flush()
+    elif mode == "orphan":
+        # A grandchild that inherits stdout and outlives the engine.
+        subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+        time.sleep(60)
+    # Report which prompt file was used so the test can check cleanup.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.txt"), "a") as f:
+        f.write(args[args.index("-f") + 1] + "\\n")
+""")
+
+
+class FakeEngineMixin:
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def fake(self, mode: str) -> pathlib.Path:
+        path = self.tmp / f"fake-{mode}"
+        path.write_text(f"#!{sys.executable} -I\n" + FAKE_ENGINE.replace("__MODE__", repr(mode)))
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+
+class RunBoundedTest(FakeEngineMixin, unittest.TestCase):
+    def test_success_is_captured(self):
+        result = bench.run_bounded([str(self.fake("ok")), "-f", "p", "-n", "5"], timeout=30)
+        self.assertEqual(result.exit_code, 0)
+        self.assertFalse(result.timed_out)
+        self.assertEqual(result.overflow, set())
+        self.assertEqual(result.stdout, b'{"schemaVersion": 0}')
+
+    def test_timeout_kills_and_reaps(self):
+        started = time.monotonic()
+        result = bench.run_bounded([str(self.fake("sleep")), "-f", "p"], timeout=1)
+        self.assertTrue(result.timed_out)
+        self.assertIsNone(result.exit_code)
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_output_is_bounded_and_process_killed(self):
+        result = bench.run_bounded([str(self.fake("flood")), "-f", "p"], timeout=30, max_bytes=100_000)
+        self.assertIn("stdout", result.overflow)
+        self.assertLessEqual(len(result.stdout), 100_000)
+        self.assertFalse(result.timed_out)
+
+    def test_grandchild_holding_pipes_is_killed_with_the_group(self):
+        started = time.monotonic()
+        result = bench.run_bounded([str(self.fake("orphan")), "-f", "p"], timeout=1)
+        self.assertTrue(result.timed_out)
+        self.assertNotIn("pipe_not_closed", result.overflow)
+        self.assertLess(time.monotonic() - started, 15)
+
+
+class ClassifyTest(unittest.TestCase):
+    def result(self, **kw):
+        base = {"exit_code": 0, "timed_out": False, "stdout": b"", "stderr": b""}
+        base.update(kw)
+        return bench.RunResult(**base)
+
+    def test_status_precedence(self):
+        ok_timings = {"grammar_failed": False, "eval_tokens": 10}
+        cases = [
+            (self.result(timed_out=True, exit_code=None), True, True, ok_timings, "timeout"),
+            (self.result(overflow={"stdout"}), True, True, ok_timings, "output_overflow"),
+            (self.result(exit_code=1), True, False, ok_timings, "nonzero_exit"),
+            (self.result(), True, True, {"grammar_failed": True, "eval_tokens": 10}, "grammar_failed"),
+            (self.result(), False, True, {"grammar_failed": True, "eval_tokens": 10}, "ok"),
+            (self.result(), True, False, {"grammar_failed": False, "eval_tokens": 1500}, "length_limit"),
+            (self.result(), True, False, ok_timings, "invalid_json"),
+            (self.result(), True, True, ok_timings, "ok"),
+        ]
+        for result, constrained, parsed, timings, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(bench.classify(result, constrained, parsed, timings, 1500), expected)
+
+
+class HarnessEndToEndTest(FakeEngineMixin, unittest.TestCase):
+    """Drive bench.main with a fake engine: real subprocess path, no model, no network."""
+
+    def run_main(self, mode, grammar=True, extra=()):
+        model = self.tmp / "model.gguf"
+        model.write_bytes(b"not a model")
+        schema = self.tmp / "schema.json"
+        schema.write_text('{"type": "object"}')
+        out = self.tmp / f"{mode}.jsonl"
+        argv = ["bench", "--llama-bin", str(self.fake(mode)), "--model", str(model),
+                "--model-sha256", bench.sha256(model), "--full-schema", str(schema),
+                "--no-time-wrapper", "--limit", "1", "--n-predict", "50", "--timeout", "2",
+                "--max-output-bytes", "100000", "--out", str(out), *extra]
+        if grammar:
+            argv += ["--grammar-schema", str(schema)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bench.main(argv), 0)
+        records = [json.loads(line) for line in out.read_text().splitlines()]
+        self.assertEqual(len(records), 1)
+        return records[0]
+
+    def test_statuses_from_fake_engine(self):
+        expectations = {
+            "ok": ("ok", True),
+            "grammar_fail": ("grammar_failed", False),
+            "convert_fail": ("nonzero_exit", False),
+            "fenced": ("invalid_json", False),
+            "length": ("length_limit", False),
+            "sleep": ("timeout", False),
+            "flood": ("output_overflow", False),
+        }
+        for mode, (status, constrained_ok) in expectations.items():
+            with self.subTest(mode=mode):
+                record = self.run_main(mode)
+                self.assertEqual(record["status"], status)
+                self.assertEqual(record["constrained_ok"], constrained_ok)
+                self.assertIn("full_schema_sha256", record)
+                self.assertEqual(record["grammar_schema_sha256"], record["full_schema_sha256"])
+
+    def test_grammar_failure_with_valid_json_is_not_a_constrained_success(self):
+        record = self.run_main("grammar_fail")
+        self.assertTrue(record["json_parsed"])
+        self.assertEqual(record["exit_code"], 0)
+        self.assertFalse(record["constrained_ok"])
+
+    def test_unconstrained_success_is_not_constrained_ok(self):
+        record = self.run_main("ok", grammar=False)
+        self.assertEqual(record["status"], "ok")
+        self.assertFalse(record["constrained_ok"])
+        self.assertIsNone(record["grammar_schema_sha256"])
+
+    def test_prompt_files_are_cleaned_up_and_outputs_not_saved_by_default(self):
+        self.run_main("ok")
+        seen = (self.tmp / "seen.txt").read_text().split()
+        self.assertTrue(seen)
+        self.assertFalse(any(pathlib.Path(p).exists() for p in seen))
+        self.assertEqual(sorted(p.name for p in self.tmp.glob("*.output.txt")), [])
+
+    def test_checksum_mismatch_runs_nothing(self):
+        model = self.tmp / "model.gguf"
+        model.write_bytes(b"x")
+        out = self.tmp / "o.jsonl"
+        rc = bench.main(["bench", "--llama-bin", str(self.fake("ok")), "--model", str(model),
+                         "--model-sha256", "0" * 64, "--full-schema", str(model), "--out", str(out)])
+        self.assertEqual(rc, 2)
+        self.assertFalse(out.exists())
+        self.assertFalse((self.tmp / "seen.txt").exists())
+
+
+CONSISTENT_SPEC = {
+    "entities": [{"id": "expense", "fields": [{"id": "amount"}, {"id": "note"}]}],
+    "state": [{"id": "total"}],
+    "screens": [
+        {"id": "home", "components": [
+            {"kind": "list", "entity": "expense", "fields": ["amount"], "rowActions": ["remove"]},
+            {"kind": "form", "entity": "expense", "action": "add", "fields": ["amount", "note"]},
+            {"kind": "button", "action": "goHome"},
+            {"kind": "stat", "value": {"kind": "aggregate", "fn": "sum", "entity": "expense", "field": "amount"}},
+        ]}
+    ],
+    "actions": [
+        {"id": "add", "op": "create", "entity": "expense",
+         "values": {"amount": {"kind": "input", "field": "amount"}, "note": {"kind": "input", "field": "note"}}},
+        {"id": "remove", "op": "delete", "entity": "expense", "confirm": True},
+        {"id": "bump", "op": "setState", "state": "total",
+         "value": {"kind": "binary", "op": "add", "left": {"kind": "state", "id": "total"},
+                   "right": {"kind": "literal", "value": 1}}},
+        {"id": "goHome", "op": "navigate", "screen": "home"},
+        {"id": "both", "op": "sequence", "steps": ["add", "bump"]},
+    ],
+}
+
+
+class ReferenceHeuristicTest(unittest.TestCase):
+    def test_consistent_spec_has_no_problems(self):
+        self.assertEqual(check_references.unresolved_references(CONSISTENT_SPEC), [])
+
+    def test_each_dangling_reference_is_reported(self):
+        mutations = [
+            (lambda s: s["screens"][0]["components"][0].update(entity="income"), "unknown entity 'income'"),
+            (lambda s: s["screens"][0]["components"][1]["fields"].append("date"), "unknown field 'date'"),
+            (lambda s: s["screens"][0]["components"][0]["rowActions"].append("x"), "unknown action 'x'"),
+            (lambda s: s["screens"][0]["components"][2].update(action="nope"), "unknown action 'nope'"),
+            (lambda s: s["actions"][0]["values"].update(date={"kind": "literal", "value": 1}), "unknown field 'date'"),
+            (lambda s: s["actions"][0]["values"]["amount"].update(field="amt"), "unknown field 'amt'"),
+            (lambda s: s["actions"][2].update(state="score"), "unknown state 'score'"),
+            (lambda s: s["actions"][2]["value"]["left"].update(id="score"), "unknown state 'score'"),
+            (lambda s: s["actions"][3].update(screen="settings"), "unknown screen 'settings'"),
+            (lambda s: s["actions"][4]["steps"].append("ghost"), "unknown action 'ghost'"),
+            (lambda s: s["screens"][0]["components"][3]["value"].update(field="cost"), "unknown field 'cost'"),
+        ]
+        for mutate, fragment in mutations:
+            with self.subTest(fragment=fragment):
+                spec = json.loads(json.dumps(CONSISTENT_SPEC))
+                mutate(spec)
+                problems = check_references.unresolved_references(spec)
+                self.assertTrue(any(fragment in p for p in problems), problems)
+
+    def test_field_resolved_against_the_actions_entity(self):
+        spec = json.loads(json.dumps(CONSISTENT_SPEC))
+        spec["entities"].append({"id": "budget", "fields": [{"id": "limit"}]})
+        spec["actions"][0]["values"]["limit"] = {"kind": "literal", "value": 5}
+        self.assertTrue(check_references.unresolved_references(spec))
+
+    def test_malformed_spec_does_not_crash(self):
+        for spec in ({}, {"screens": [1, {"components": [None, {"kind": "list"}]}]}, {"actions": ["x", {}]}):
+            with self.subTest(spec=spec):
+                check_references.unresolved_references(spec)
+
+
+class SummarizeTest(unittest.TestCase):
+    def record(self, **kw):
+        base = {"status": "ok", "constrained": True, "constrained_ok": True, "json_parsed": True,
+                "schema_valid": True, "wall_s": 1.0, "model_sha256": "a" * 64, "grammar_schema_sha256": "b" * 64}
+        base.update(kw)
+        return base
+
+    def test_schema_valid_fallback_is_not_counted_as_constrained_success(self):
+        records = [self.record(), self.record(status="grammar_failed", constrained_ok=False)]
+        s = summarize.summarize(records)
+        self.assertEqual(s["constrained_ok"], 1)
+        self.assertEqual(s["schema_valid"], 2)
+        self.assertEqual(s["statuses"], {"grammar_failed": 1, "ok": 1})
+
+    def test_unvalidated_and_unconstrained_runs(self):
+        s = summarize.summarize([self.record(constrained=False, constrained_ok=False, schema_valid=None)])
+        self.assertIsNone(s["constrained_ok"])
+        self.assertFalse(s["schema_validated"])
+        self.assertEqual(s["schema_valid"], 0)
+
+    def test_nearest_rank_percentiles(self):
+        values = [float(v) for v in range(1, 11)]
+        self.assertEqual(summarize.nearest_rank(values, 50), 5.0)
+        self.assertEqual(summarize.nearest_rank(values, 95), 10.0)
+        self.assertIsNone(summarize.nearest_rank([], 50))
 
 
 class IntentsFileTest(unittest.TestCase):
