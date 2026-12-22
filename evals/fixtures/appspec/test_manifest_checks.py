@@ -211,7 +211,13 @@ class BehaviorManifestTest(unittest.TestCase):
             ("rejected", [True], "list of integers"),
             ("rejected", "4", "list of integers"),
             ("state", [], "expect.state must be an object"),
-            ("state", {"a": [3]}, "values must be scalars"),
+            ("state", {"a": [3]}, "declared state types"),
+            ("state", {"a": True}, "declared state types"),
+            ("state", {"a": 3.0}, "declared state types"),
+            ("state", {"a": "3"}, "declared state types"),
+            ("state", {"a": None}, "declared state types"),
+            ("state", {"phase": "finished"}, "declared state types"),
+            ("state", {"phase": 0}, "declared state types"),
             ("recordCount", {"match": -1}, "non-negative integers"),
             ("recordCount", {"match": True}, "non-negative integers"),
             ("recordCount", None, "recordCount must be an object"),
@@ -221,6 +227,24 @@ class BehaviorManifestTest(unittest.TestCase):
                 self.setUp()
                 self.first["expect"][key] = bad
                 self.assert_rejected(fragment)
+
+    def test_state_type_matching(self):
+        self.assertTrue(mc.matches_state_type(3, {"type": "integer"}))
+        self.assertFalse(mc.matches_state_type(True, {"type": "integer"}))
+        self.assertTrue(mc.matches_state_type(False, {"type": "boolean"}))
+        self.assertFalse(mc.matches_state_type(0, {"type": "boolean"}))
+        self.assertTrue(mc.matches_state_type("x", {"type": "string"}))
+        self.assertTrue(mc.matches_state_type("wonA", {"type": "enum", "values": ["wonA"]}))
+        self.assertFalse(mc.matches_state_type("wonA", {"type": "enum"}))
+        self.assertFalse(mc.matches_state_type(1, {"type": "decimal"}))
+
+    def test_same_value_does_not_coerce(self):
+        for actual, expected in ((True, 1), (1, True), (0, False), (1, 1.0), ("1", 1), (None, False)):
+            with self.subTest(actual=actual, expected=expected):
+                self.assertFalse(mc.same_value(actual, expected))
+        for value in (0, 3, True, "playing", None):
+            with self.subTest(value=value):
+                self.assertTrue(mc.same_value(value, value))
 
     def test_malformed_dispatch_rejected(self):
         for bad in ([], None, "pointA", [1], ["pointA"] * (mc.MAX_DISPATCH + 1)):

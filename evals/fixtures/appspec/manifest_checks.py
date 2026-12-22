@@ -10,7 +10,8 @@ on a manifest that asserts nothing.
   expectation fields, and at least one fixture per layer.
 - `check_behavior_manifest(behavior.json, manifest, load_spec)`: exact keys,
   unique scenario IDs, fixtures restricted to listed `valid` fixtures, known
-  actions, state and entity references that exist in the fixture, non-empty
+  actions, state and entity references that exist in the fixture, expected
+  state values of the declared state type (no bool/int coercion), non-empty
   assertions, rejection indexes within the dispatch, and coverage (every
   guarded valid fixture has a scenario, and at least one scenario expects a
   rejection).
@@ -132,6 +133,26 @@ def _ids(items: object) -> set[str]:
     return {i["id"] for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)}
 
 
+def matches_state_type(value: object, declaration: dict) -> bool:
+    """True if `value` is a legal value of the declared state variable (no bool/int coercion)."""
+    kind = declaration.get("type")
+    if kind == "integer":
+        return is_int(value)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "enum":
+        values = declaration.get("values")
+        return isinstance(value, str) and isinstance(values, list) and value in values
+    return False
+
+
+def same_value(actual: object, expected: object) -> bool:
+    """Type-aware equality: `True` never equals `1`, and `1` never equals `1.0`."""
+    return type(actual) is type(expected) and actual == expected
+
+
 def check_behavior_manifest(
     behavior: object, manifest: dict, load_spec: Callable[[str], dict]
 ) -> list[str]:
@@ -209,9 +230,16 @@ def check_behavior_manifest(
             unknown_state = sorted(set(state) - states)
             if unknown_state:
                 errors.append(f"{where}: unknown state {unknown_state}")
-            bad = sorted(k for k, v in state.items() if not (v is None or isinstance(v, (str, bool, int))))
+            declarations = {
+                d["id"]: d
+                for d in spec.get("state") or []
+                if isinstance(d, dict) and isinstance(d.get("id"), str)
+            }
+            bad = sorted(
+                k for k, v in state.items() if k in declarations and not matches_state_type(v, declarations[k])
+            )
             if bad:
-                errors.append(f"{where}: expect.state values must be scalars: {bad}")
+                errors.append(f"{where}: expect.state values do not match the declared state types: {bad}")
         if not isinstance(counts, dict):
             errors.append(f"{where}: expect.recordCount must be an object")
         else:

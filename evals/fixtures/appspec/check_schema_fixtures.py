@@ -167,7 +167,7 @@ def check_behavior(behavior: dict, failures: list[str]) -> int:
         if rejected != expect["rejected"]:
             failures.append(f"{where}: rejected {rejected}, expected {expect['rejected']}")
         for key, value in expect["state"].items():
-            if sim.state.get(key) != value:
+            if key not in sim.state or not manifest_checks.same_value(sim.state[key], value):
                 failures.append(f"{where}: state {key}={sim.state.get(key)!r}, expected {value!r}")
         for entity, count in expect["recordCount"].items():
             if len(sim.records.get(entity, [])) != count:
