@@ -1,0 +1,37 @@
+name: Baseline CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Documentation baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in README.md AGENTS.md ROADMAP.md ARCHITECTURE.md BACKLOG.md SECURITY.md CONTRIBUTING.md docs/APP_SPEC.md docs/EVALS.md docs/PR_REVIEW.md LICENSE; do
+            test -s "$file"
+          done
+      - name: Rust format, lint and test
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Cargo.lock
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Planning-stage notice
+        if: ${{ hashFiles('Cargo.toml') == '' }}
+        run: echo "Documentation-only bootstrap; no Rust build or security scanner has run."
