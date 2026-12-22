@@ -1,15 +1,29 @@
 #!/usr/bin/env python3
-"""Fail-closed policy check for GitHub Actions workflows (GO-007).
+"""Fail-closed policy lint for GitHub Actions workflows (GO-007).
 
-Standard library only, so the check itself adds no supply-chain dependency.
-It is a conservative line-based linter, not a YAML parser: it may reject
-unusual-but-safe formatting, and that is intended (rewrite the workflow
-in the plain style instead of weakening the check).
+Standard library only, so the lint itself adds no supply-chain dependency.
+
+How it works:
+
+1. **Strict structural parse.** Workflows must use a small, plain subset of
+   YAML: block mappings and sequences, plain or quoted scalars, flow sequences
+   of scalars, and `|`/`>` block scalars. Anything else is rejected rather
+   than guessed at, so a construct this parser does not understand fails the
+   check instead of slipping past it. That covers anchors, aliases, tags,
+   flow mappings, multi-document files, merge keys, complex keys, duplicate
+   keys, multi-line plain scalars, tabs, and a value on the line after its key.
+2. **Allowlists, bound to structure.** Top-level keys, trigger events, job
+   keys, step keys, runner labels and permission values come from closed
+   allowlists. Each rule is checked per job or per step on the parsed tree.
+   Every scalar is also scanned for the `secrets` context.
+
+**Status: advisory lint.** CI runs it from the PR head, so a PR can modify the
+lint itself. Real enforcement needs branch protection plus human review of
+`.github/**` (docs/CI_SECURITY.md, docs/PR_REVIEW.md). Adding a feature that is
+outside the subset or the allowlists needs a reviewed change to this file.
 
 Usage:
     python3 -I -B .github/scripts/check_workflows.py [WORKFLOW_DIR_OR_FILE ...]
-
-Defaults to .github/workflows. Exit 0 when all files comply, 1 otherwise.
 """
 
 from __future__ import annotations
@@ -18,84 +32,404 @@ import pathlib
 import re
 import sys
 
+# ---------------------------------------------------------------------------
+# Restricted YAML subset parser
+# ---------------------------------------------------------------------------
+
+
+class Unsupported(Exception):
+    """Raised for any YAML construct outside the supported subset."""
+
+    def __init__(self, line: int, message: str):
+        super().__init__(f"line {line}: {message}")
+        self.line = line
+
+
+class Scalar(str):
+    """A string scalar that remembers its source line."""
+
+    line: int
+
+    def __new__(cls, value: str, line: int):
+        obj = super().__new__(cls, value)
+        obj.line = line
+        return obj
+
+
+KEY_RE = re.compile(r"""^(?P<key>[A-Za-z0-9_][A-Za-z0-9_.\-/]*|"[^"\\]*"|'[^']*')\s*:(?:\s+(?P<rest>.*))?$""")
+FORBIDDEN_PLAIN_START = set("&*!{}%@`?<")
+
+
+def strip_comment(text: str) -> str:
+    """Remove a trailing comment, honoring quotes. `#` starts a comment only at
+    the line start or after whitespace."""
+    quote = None
+    for i, ch in enumerate(text):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"" and (i == 0 or text[i - 1] in " :[,-"):
+            quote = ch
+        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
+            return text[:i].rstrip()
+    if quote:
+        return text  # unterminated quote: let scalar parsing reject it
+    return text.rstrip()
+
+
+def parse_scalar(text: str, line: int):
+    text = text.strip()
+    if text == "":
+        raise Unsupported(line, "empty value")
+    if text[0] == '"':
+        if len(text) < 2 or not text.endswith('"') or '"' in text[1:-1].replace('\\"', ""):
+            raise Unsupported(line, "malformed double-quoted scalar")
+        return Scalar(text[1:-1].replace('\\"', '"').replace("\\\\", "\\"), line)
+    if text[0] == "'":
+        inner = text[1:-1]
+        if len(text) < 2 or not text.endswith("'") or "'" in inner.replace("''", ""):
+            raise Unsupported(line, "malformed single-quoted scalar")
+        return Scalar(inner.replace("''", "'"), line)
+    if text[0] == "[":
+        return parse_flow_sequence(text, line)
+    if text[0] in FORBIDDEN_PLAIN_START:
+        raise Unsupported(line, f"unsupported YAML syntax starting with {text[0]!r} (anchors, aliases, tags, flow mappings)")
+    if text.startswith("<<"):
+        raise Unsupported(line, "merge keys are not supported")
+    if ": " in text or text.endswith(":"):
+        raise Unsupported(line, "nested mapping on one line is not supported")
+    return Scalar(text, line)
+
+
+def parse_flow_sequence(text: str, line: int) -> list:
+    if not text.endswith("]"):
+        raise Unsupported(line, "malformed flow sequence")
+    inner = text[1:-1].strip()
+    if not inner:
+        return []
+    if any(c in inner for c in "[]{}"):
+        raise Unsupported(line, "nested flow collections are not supported")
+    items = []
+    for raw in inner.split(","):
+        items.append(parse_scalar(raw, line))
+    return items
+
+
+def tokenize(text: str) -> list[tuple[int, int, str]]:
+    """Return (line_number, indent, content) for meaningful lines, with block
+    scalars collapsed into the line that introduces them."""
+    if "\t" in text:
+        raise Unsupported(text[: text.index("\t")].count("\n") + 1, "tab characters are not allowed")
+    raw_lines = text.split("\n")
+    tokens: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(raw_lines):
+        raw = raw_lines[i]
+        number = i + 1
+        stripped = raw.strip()
+        if stripped in ("---", "...") or stripped.startswith(("--- ", "%")):
+            raise Unsupported(number, "document markers and directives are not supported")
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        content = strip_comment(raw[indent:])
+        block = re.search(r"(?:^|:\s+|^-\s+)([|>])([+-]?)$", content)
+        if block:
+            # Collect block scalar lines: more indented than this line, or blank.
+            body = []
+            j = i + 1
+            while j < len(raw_lines):
+                nxt = raw_lines[j]
+                if nxt.strip() and (len(nxt) - len(nxt.lstrip(" "))) <= indent:
+                    break
+                body.append(nxt)
+                j += 1
+            while body and not body[-1].strip():
+                body.pop()
+            min_indent = min((len(b) - len(b.lstrip(" ")) for b in body if b.strip()), default=0)
+            value = "\n".join(b[min_indent:] for b in body)
+            tokens.append((number, indent, content[: block.start(1)] + "\x00BLOCK\x00" + value))
+            i = j
+            continue
+        tokens.append((number, indent, content))
+        i += 1
+    return tokens
+
+
+class Parser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self):
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def parse_node(self, indent: int):
+        tok = self.peek()
+        if tok is None or tok[1] < indent:
+            return None
+        if tok[1] != indent:
+            raise Unsupported(tok[0], "unexpected indentation")
+        if tok[2].startswith("- ") or tok[2] == "-":
+            return self.parse_sequence(indent)
+        return self.parse_mapping(indent)
+
+    def value_after_key(self, number: int, indent: int, rest: str | None, child_min_indent: int):
+        if rest is not None and rest.startswith("\x00BLOCK\x00"):
+            return Scalar(rest[len("\x00BLOCK\x00"):], number)
+        if rest:
+            return parse_scalar(rest, number)
+        nxt = self.peek()
+        if nxt is None or nxt[1] < child_min_indent:
+            return None  # empty value (e.g. `pull_request:`)
+        if nxt[1] == indent and (nxt[2].startswith("- ") or nxt[2] == "-"):
+            # GitHub style: sequence at the same indent as its key is not used here.
+            raise Unsupported(nxt[0], "sequence must be indented under its key")
+        child = self.parse_node(nxt[1])
+        if not isinstance(child, (dict, list)):
+            raise Unsupported(nxt[0], "value on the line after its key is not supported")
+        return child
+
+    def parse_mapping(self, indent: int) -> dict:
+        result: dict = {}
+        while True:
+            tok = self.peek()
+            if tok is None or tok[1] < indent:
+                return result
+            number, tok_indent, content = tok
+            if tok_indent != indent:
+                raise Unsupported(number, "unexpected indentation")
+            if content.startswith("- ") or content == "-":
+                raise Unsupported(number, "sequence item where a mapping key was expected")
+            if content.startswith("? "):
+                raise Unsupported(number, "complex keys are not supported")
+            block_rest = None
+            if "\x00BLOCK\x00" in content:
+                head, _, body = content.partition("\x00BLOCK\x00")
+                content, block_rest = head.rstrip(), "\x00BLOCK\x00" + body
+            match = KEY_RE.match(content + (" " if block_rest is not None else ""))
+            if not match:
+                raise Unsupported(number, f"cannot parse mapping entry {content[:40]!r}")
+            key = match.group("key")
+            if key[0] in "'\"":
+                key = key[1:-1]
+            if key == "<<":
+                raise Unsupported(number, "merge keys are not supported")
+            if key in result:
+                raise Unsupported(number, f"duplicate key {key!r}")
+            self.pos += 1
+            rest = block_rest if block_rest is not None else match.group("rest")
+            result[Scalar(key, number)] = self.value_after_key(number, indent, rest, indent + 1)
+
+    def parse_sequence(self, indent: int) -> list:
+        result: list = []
+        while True:
+            tok = self.peek()
+            if tok is None or tok[1] < indent:
+                return result
+            number, tok_indent, content = tok
+            if tok_indent != indent:
+                raise Unsupported(number, "unexpected indentation")
+            if not (content.startswith("- ") or content == "-"):
+                return result if result else self._fail(number)
+            item = content[2:] if content.startswith("- ") else ""
+            if item.startswith("- "):
+                raise Unsupported(number, "nested inline sequences are not supported")
+            if "\x00BLOCK\x00" in item and not KEY_RE.match(item.partition("\x00BLOCK\x00")[0].rstrip() + " "):
+                raise Unsupported(number, "block scalar sequence items are not supported")
+            item_indent = indent + 2
+            head = item.partition("\x00BLOCK\x00")[0].rstrip()
+            if head and KEY_RE.match(head + (" " if "\x00BLOCK\x00" in item else "")):
+                # Inline mapping: rewrite the token as a mapping line at item_indent.
+                self.tokens[self.pos] = (number, item_indent, item)
+                result.append(self.parse_mapping(item_indent))
+            elif item:
+                self.pos += 1
+                result.append(parse_scalar(item, number))
+            else:
+                self.pos += 1
+                child = self.parse_node(item_indent)
+                if child is None:
+                    raise Unsupported(number, "empty sequence item")
+                result.append(child)
+
+    @staticmethod
+    def _fail(number):
+        raise Unsupported(number, "expected a sequence item")
+
+
+def parse_workflow(text: str):
+    tokens = tokenize(text)
+    parser = Parser(tokens)
+    root = parser.parse_node(0) if tokens else None
+    if parser.pos != len(tokens):
+        raise Unsupported(tokens[parser.pos][0], "unparsed content (inconsistent indentation)")
+    if not isinstance(root, dict):
+        raise Unsupported(1, "workflow root must be a mapping")
+    return root
+
+
+# ---------------------------------------------------------------------------
+# Policy
+# ---------------------------------------------------------------------------
+
 SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
-USES = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"\s#]+)['\"]?")
-FORBIDDEN_TRIGGERS = ("pull_request_target", "workflow_run")
-# Untrusted, attacker-controlled context values that must never be
-# interpolated straight into a shell `run:` script.
+HOSTED_RUNNER = re.compile(r"^(ubuntu|windows|macos)-[0-9a-z.\-]+$")
+ROOT_KEYS = {"name", "run-name", "on", "permissions", "env", "concurrency", "jobs", "defaults"}
+ALLOWED_EVENTS = {"pull_request", "push", "workflow_dispatch", "schedule", "merge_group"}
+FORBIDDEN_EVENTS = {"pull_request_target", "workflow_run"}
+JOB_KEYS = {
+    "name", "runs-on", "timeout-minutes", "permissions", "steps", "needs", "if", "env",
+    "defaults", "strategy", "continue-on-error", "concurrency", "outputs",
+}
+STEP_KEYS = {
+    "name", "id", "if", "uses", "with", "run", "shell", "env", "working-directory",
+    "continue-on-error", "timeout-minutes",
+}
+PERMISSION_VALUES = {"read", "none"}
 UNTRUSTED_CONTEXT = re.compile(
-    r"\$\{\{\s*github\.(?:head_ref|event\.(?:pull_request\.(?:title|body|head\.ref|head\.label)"
-    r"|issue\.(?:title|body)|comment\.body|review\.body|review_comment\.body|commits|head_commit"
-    r"|pages|discussion))"
+    r"github\s*\.\s*(?:head_ref|event\s*\.\s*(?:pull_request\s*\.\s*(?:title|body|head\s*\.\s*(?:ref|label))"
+    r"|issue\s*\.\s*(?:title|body)|comment\s*\.\s*body|review\s*\.\s*body|review_comment\s*\.\s*body"
+    r"|commits|head_commit|pages|discussion))"
+    r"|github\s*\[|github\s*\.\s*event\s*\[",
+    re.IGNORECASE,
 )
-TOP_LEVEL_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):")
+
+
+def walk_scalars(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from walk_scalars(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from walk_scalars(value)
+    elif isinstance(node, Scalar):
+        yield node
+
+
+def line_of(node, default: int) -> int:
+    return getattr(node, "line", default)
+
+
+def check_permissions(where: str, perms, errors: list[str]) -> None:
+    if not isinstance(perms, dict) or not perms:
+        errors.append(f"{where}: permissions must be a non-empty mapping of scope: read|none "
+                      "(write permission requires a human-reviewed exception)")
+        return
+    for scope, value in perms.items():
+        if not isinstance(value, Scalar) or value not in PERMISSION_VALUES:
+            errors.append(f"{where}:{scope.line}: permission '{scope}: {value}' not allowed; only read/none "
+                          "(write permission requires a human-reviewed exception)")
+
+
+def events_of(on, errors: list[str], name: str) -> list[Scalar]:
+    if isinstance(on, Scalar):
+        return [on]
+    if isinstance(on, list) and all(isinstance(e, Scalar) for e in on):
+        return list(on)
+    if isinstance(on, dict):
+        return list(on.keys())
+    errors.append(f"{name}: unsupported 'on:' structure")
+    return []
+
+
+def check_step(where: str, step, errors: list[str]) -> None:
+    if not isinstance(step, dict):
+        errors.append(f"{where}: step must be a mapping")
+        return
+    for key in step:
+        if key not in STEP_KEYS:
+            errors.append(f"{where}:{key.line}: step key '{key}' is not allowed")
+    uses, run = step.get("uses"), step.get("run")
+    if (uses is None) == (run is None):
+        errors.append(f"{where}: step must have exactly one of 'uses' or 'run'")
+    if uses is not None:
+        if not isinstance(uses, Scalar):
+            errors.append(f"{where}: 'uses' must be a scalar")
+        elif uses.startswith("docker://"):
+            errors.append(f"{where}:{uses.line}: docker:// actions are not allowed ({uses})")
+        elif not uses.startswith("./") and not SHA_PIN.match(uses):
+            errors.append(f"{where}:{uses.line}: action must be pinned to a full 40-char commit SHA ({uses})")
+        elif uses.startswith("actions/checkout@"):
+            with_ = step.get("with")
+            persist = with_.get("persist-credentials") if isinstance(with_, dict) else None
+            if not (isinstance(persist, Scalar) and persist == "false"):
+                errors.append(f"{where}: actions/checkout must set 'persist-credentials: false'")
+    if run is not None:
+        if not isinstance(run, Scalar):
+            errors.append(f"{where}: 'run' must be a scalar")
+        elif UNTRUSTED_CONTEXT.search(run):
+            errors.append(f"{where}:{run.line}: untrusted github context interpolated into run script; pass it via env")
+
+
+def check_job(name: str, job_id: Scalar, job, errors: list[str]) -> None:
+    where = f"{name}: job '{job_id}'"
+    if not isinstance(job, dict):
+        errors.append(f"{where}: must be a mapping")
+        return
+    for key in job:
+        if key not in JOB_KEYS:
+            errors.append(f"{where}:{key.line}: key '{key}' is not allowed "
+                          "(reusable workflows, secrets, containers, services and environments need review)")
+    runs_on = job.get("runs-on")
+    labels = [runs_on] if isinstance(runs_on, Scalar) else runs_on if isinstance(runs_on, list) else None
+    if not labels or not all(isinstance(label, Scalar) for label in labels):
+        errors.append(f"{where}: 'runs-on' must be GitHub-hosted runner label(s)")
+    else:
+        for label in labels:
+            if "self-hosted" in label.lower():
+                errors.append(f"{where}:{label.line}: self-hosted runners are forbidden for this repository's PR workflows")
+            elif not HOSTED_RUNNER.match(label):
+                errors.append(f"{where}:{label.line}: runner label '{label}' is not an allowed GitHub-hosted label")
+    timeout = job.get("timeout-minutes")
+    if not (isinstance(timeout, Scalar) and timeout.isdigit() and 1 <= int(timeout) <= 360):
+        errors.append(f"{where}: every job must set a job-level 'timeout-minutes' (1-360)")
+    if "permissions" in job:
+        check_permissions(where, job["permissions"], errors)
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps:
+        errors.append(f"{where}: 'steps' must be a non-empty list")
+        return
+    for index, step in enumerate(steps):
+        check_step(f"{where} step {index}", step, errors)
 
 
 def check_text(name: str, text: str) -> list[str]:
+    try:
+        root = parse_workflow(text)
+    except Unsupported as exc:
+        return [f"{name}: unsupported or ambiguous YAML ({exc}); rewrite in the plain supported subset"]
+
     errors: list[str] = []
-    # YAML quoting must not hide a key or value from the line-based rules
-    # ("pull_request_target":, contents: 'write', "uses": ...), so match on an
-    # unquoted copy. No rule here depends on quote characters.
-    lines = text.replace('"', "").replace("'", "").splitlines()
-    top_keys = {m.group(1) for line in lines if (m := TOP_LEVEL_KEY.match(line))}
+    for key in root:
+        if key not in ROOT_KEYS:
+            errors.append(f"{name}:{key.line}: top-level key '{key}' is not allowed")
 
-    if "permissions" not in top_keys:
+    if "on" not in root:
+        errors.append(f"{name}: missing 'on:'")
+    for event in events_of(root.get("on"), errors, name):
+        if event in FORBIDDEN_EVENTS:
+            errors.append(f"{name}:{event.line}: trigger '{event}' is forbidden (runs with elevated context)")
+        elif event not in ALLOWED_EVENTS:
+            errors.append(f"{name}:{event.line}: trigger '{event}' is not in the reviewed allowlist")
+
+    if "permissions" not in root:
         errors.append(f"{name}: missing top-level 'permissions:' (default must be explicit and read-only)")
+    else:
+        check_permissions(f"{name}: top-level", root["permissions"], errors)
 
-    in_run_block = False
-    run_indent = -1
-    for number, line in enumerate(lines, start=1):
-        stripped = line.split("#", 1)[0] if not line.lstrip().startswith("run:") else line
-        content = stripped.strip()
-        indent = len(line) - len(line.lstrip())
-        where = f"{name}:{number}"
+    jobs = root.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        errors.append(f"{name}: 'jobs' must be a non-empty mapping")
+    else:
+        for job_id, job in jobs.items():
+            check_job(name, job_id, job, errors)
 
-        for trigger in FORBIDDEN_TRIGGERS:
-            if re.search(rf"(^|[\s\[,]){trigger}\s*(:|,|\]|$)", content):
-                errors.append(f"{where}: trigger '{trigger}' is forbidden (runs with elevated context)")
-
-        if re.search(r"\bwrite-all\b", content) or re.search(r":\s*write\b", content):
-            errors.append(f"{where}: write permission requires a human-reviewed exception; not allowed here")
-
-        if re.search(r"\bself-hosted\b", content):
-            errors.append(f"{where}: self-hosted runners are forbidden for this repository's PR workflows")
-
-        # Any other use of the secrets context: secrets.X, secrets[...],
-        # toJSON(secrets), `secrets: inherit` for reusable workflows.
-        if re.search(r"\bsecrets\b", content.replace("secrets.GITHUB_TOKEN", "")):
-            errors.append(f"{where}: repository secrets must not be referenced by PR workflows")
-
-        match = USES.match(line)
-        if match:
-            ref = match.group(1)
-            if ref.startswith("docker://"):
-                errors.append(f"{where}: docker:// actions are not allowed ({ref})")
-            elif not ref.startswith("./") and not SHA_PIN.match(ref):
-                errors.append(f"{where}: action must be pinned to a full 40-char commit SHA ({ref})")
-
-        # Track `run:` scripts (single-line or block) for script injection.
-        run_match = re.match(r"^(\s*)(?:-\s+)?run:\s*(.*)$", line)
-        if run_match:
-            in_run_block = True
-            run_indent = len(run_match.group(1))
-            if UNTRUSTED_CONTEXT.search(run_match.group(2)):
-                errors.append(f"{where}: untrusted github context interpolated into run script; pass it via env")
-            continue
-        if in_run_block:
-            if content and indent <= run_indent:
-                in_run_block = False
-            elif UNTRUSTED_CONTEXT.search(line):
-                errors.append(f"{where}: untrusted github context interpolated into run script; pass it via env")
-
-    checkout_steps = sum(1 for line in lines if (m := USES.match(line)) and m.group(1).startswith("actions/checkout@"))
-    no_persist = sum(1 for line in lines if re.match(r"^\s*persist-credentials:\s*false\s*$", line))
-    if checkout_steps > no_persist:
-        errors.append(f"{name}: every actions/checkout step must set 'persist-credentials: false'")
-
-    jobs_runs_on = sum(1 for line in lines if re.match(r"^\s+runs-on:", line))
-    jobs_timeout = sum(1 for line in lines if re.match(r"^\s{4}timeout-minutes:\s*\d+\s*$", line))
-    if jobs_runs_on > jobs_timeout:
-        errors.append(f"{name}: every job must set a job-level 'timeout-minutes'")
+    for scalar in walk_scalars(root):
+        if re.search(r"\bsecrets\b", scalar.replace("secrets.GITHUB_TOKEN", "")):
+            errors.append(f"{name}:{scalar.line}: repository secrets must not be referenced by PR workflows")
     return errors
 
 
@@ -122,7 +456,7 @@ def main(argv: list[str]) -> int:
         print(error, file=sys.stderr)
     if errors:
         return 1
-    print(f"OK: {len(files)} workflow file(s) comply with the CI security policy")
+    print(f"OK: {len(files)} workflow file(s) comply with the CI security policy (advisory lint)")
     return 0
 
 

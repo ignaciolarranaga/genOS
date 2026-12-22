@@ -120,8 +120,8 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_quoted_write_permission_rejected(self):
         self.assert_rejected(GOOD.replace("contents: read", "contents: 'write'"), "write permission")
 
-    def test_flow_mapping_write_permission_rejected(self):
-        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", "permissions: { contents: write }"), "write permission")
+    def test_flow_mapping_rejected_as_unsupported(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", "permissions: { contents: write }"), "unsupported")
 
     def test_quoted_uses_key_rejected(self):
         self.assert_rejected(GOOD.replace(f"- uses: {PIN}", '- "uses": actions/checkout@v4'), "full 40-char commit SHA")
@@ -144,6 +144,93 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_github_token_alone_allowed(self):
         self.assertEqual(errors_for(GOOD.replace('echo "hello"', 'echo "${{ secrets.GITHUB_TOKEN }}" > /dev/null')), [])
+
+    # --- Structural / fail-closed cases (review: bind checks to jobs/steps,
+    # reject unsupported YAML instead of guessing) ---
+    def test_value_on_next_line_rejected(self):
+        self.assert_rejected(GOOD.replace("  contents: read", "  contents:\n    write"), "unsupported")
+
+    def test_anchor_and_alias_rejected(self):
+        text = GOOD.replace("permissions:\n  contents: read", "permissions: &p\n  contents: read")
+        self.assert_rejected(text, "unsupported")
+        self.assert_rejected(GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: *t\n"), "unsupported")
+
+    def test_tag_rejected(self):
+        self.assert_rejected(GOOD.replace("contents: read", "contents: !!str write"), "unsupported")
+
+    def test_multi_document_rejected(self):
+        self.assert_rejected(GOOD + "---\npermissions: write-all\n", "unsupported")
+
+    def test_duplicate_key_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  contents: write\n"), "duplicate")
+
+    def test_merge_key_rejected(self):
+        self.assert_rejected(GOOD.replace("  contents: read", "  <<: x"), "unsupported")
+
+    def test_tab_indentation_rejected(self):
+        self.assert_rejected(GOOD.replace("  contents: read", "\tcontents: read"), "unsupported")
+
+    def test_quoted_permissions_key_still_checked(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", '"permissions":\n  contents: write'), "write permission")
+
+    def test_scalar_write_all_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", "permissions: write-all"), "write permission")
+
+    def test_read_all_scalar_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", "permissions: read-all"), "permissions must be")
+
+    def test_job_level_write_permission_rejected(self):
+        text = GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    permissions:\n      pull-requests: write\n")
+        self.assert_rejected(text, "write permission")
+
+    def test_persist_credentials_bound_to_each_checkout_step(self):
+        # Two checkouts, one compliant, plus a stray persist-credentials elsewhere:
+        # a line-counting check would pass; a per-step check must not.
+        text = GOOD.replace(
+            '      - name: Test\n',
+            f"      - uses: {PIN}\n      - name: Stray\n        run: echo ok\n        with:\n          persist-credentials: false\n      - name: Test\n",
+        )
+        self.assert_rejected(text, "persist-credentials")
+
+    def test_timeout_bound_to_each_job(self):
+        text = GOOD + "  second:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n        timeout-minutes: 5\n"
+        self.assert_rejected(text, "job 'second': every job must set")
+
+    def test_reusable_workflow_job_rejected(self):
+        text = GOOD + "  reuse:\n    uses: org/repo/.github/workflows/x.yml@v1\n"
+        self.assert_rejected(text, "key 'uses' is not allowed")
+
+    def test_container_job_rejected(self):
+        text = GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: node:20\n")
+        self.assert_rejected(text, "key 'container' is not allowed")
+
+    def test_unknown_event_rejected(self):
+        self.assert_rejected(GOOD.replace("  push:\n", "  issue_comment:\n"), "not in the reviewed allowlist")
+
+    def test_expression_runner_label_rejected(self):
+        self.assert_rejected(GOOD.replace("ubuntu-latest", "${{ matrix.os }}"), "not an allowed GitHub-hosted label")
+
+    def test_unknown_top_level_key_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n", "x-extra: 1\npermissions:\n"), "top-level key")
+
+    def test_unknown_step_key_rejected(self):
+        self.assert_rejected(GOOD.replace("        run: |\n", "        shell-override: x\n        run: |\n"), "step key")
+
+    def test_step_with_uses_and_run_rejected(self):
+        self.assert_rejected(GOOD.replace("      - name: Test\n", f"      - name: Test\n        uses: {PIN}\n"), "exactly one")
+
+    def test_comment_cannot_fake_a_pin(self):
+        self.assert_rejected(GOOD.replace(f"- uses: {PIN} # v4.2.2", f"- uses: actions/checkout@v4 #@{PIN.split('@')[1]}"), "full 40-char commit SHA")
+
+    def test_bracket_context_access_in_run_rejected(self):
+        self.assert_rejected(GOOD.replace('echo "hello"', "echo \"${{ github['head_ref'] }}\""), "untrusted github context")
+
+    def test_folded_block_run_checked(self):
+        text = GOOD.replace('        run: |\n          echo "hello"\n', "        run: >\n          echo ${{ github.event.issue.title }}\n")
+        self.assert_rejected(text, "untrusted github context")
+
+    def test_secrets_key_anywhere_rejected(self):
+        self.assert_rejected(GOOD.replace("        with:\n", "        with:\n          token: ${{ secrets.PAT }}\n"), "secrets")
 
     def test_local_action_allowed(self):
         text = GOOD.replace(f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n",
