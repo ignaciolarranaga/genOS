@@ -11,7 +11,7 @@ A minimal Jetpack Compose shell that opens on an emulator and shows a static pla
 | `compileSdk` | 37.2 (`release(37) { minorApiLevel = 2 }`) | Required by current AndroidX (`androidx.core` 1.19 requires compileSdk ≥ 37) |
 | Package / namespace | `org.genos.shell` | |
 | Permissions | **none** declared | Local-first (threat model control C-12b). The merged manifest adds only AndroidX's signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` |
-| Backup | `allowBackup=false`, plus data-extraction and full-backup rules that exclude every domain | User data must not leave the device through backup or device transfer |
+| Backup | `allowBackup=false`, plus data-extraction rules (Android 12+: `<cloud-backup>` and `<device-transfer>`) and full-backup rules (Android 11 and lower) that exclude all nine Auto Backup domains, including device-protected storage (`device_root`, `device_file`, `device_database`, `device_sharedpref`). On Android 12+, `allowBackup=false` does **not** stop device-to-device transfer; only the `<device-transfer>` rules do | User data must not leave the device through backup or device transfer. Enforced statically in CI by `tools/check_backup_rules.py` against the merged manifest |
 
 Pinned build versions are in [`gradle/libs.versions.toml`](gradle/libs.versions.toml):
 
@@ -67,11 +67,18 @@ Host: macOS 27.3 on Apple silicon. Gradle ran on Temurin 20.0.2, and the Kotlin/
 | Manual launch `am start -W` | Status ok, cold start 837 ms on the emulator. Emulator timing is **not** representative of a phone |
 | UI dump | Shows "genOS" and "Host shell spike — no core or model connected" |
 | Requested permissions (`dumpsys package`) | Only `org.genos.shell.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (AndroidX, signature-level). No INTERNET |
+| `tools/check_backup_rules.py` on both merged debug manifests | OK. 9 stdlib unit tests with synthetic manifests cover every missing domain in every section, `<include>`, partial paths, unknown domains, duplicates, a missing section, `allowBackup`/`backupAgent`/references, permissions and XML entities |
+| Backup with synthetic data (manual; `bmgr` with `com.android.localtransport`) | A marker file was seeded via `run-as` into `files/`, `databases/`, `shared_prefs/`, the data root and device-protected `files/`. **Cloud** (`is_encrypted=true`): "Backup is not allowed". **Device-to-device** (`is_device_transfer=true`): current rules gave the transport no data (package rejected, nothing transferred). Control builds: with `<device-transfer>` emptied, D2D succeeded; with the **previous five-domain rules**, D2D transferred data (progress 3072 bytes, `Success`). The previous rules leaked device-protected storage, and this change fixes that |
 
 **Physical reference device: not available.** No physical Android device was connected or available to this contributor during the spike (`adb devices` listed only the emulator). The physical-device gates in ROADMAP.md and GO-006/GO-042 remain open.
 
 ## Known limitations
 
 - No launcher icon yet (lint `MissingApplicationIcon`).
-- CI (`.github/workflows/android.yml`) validates the Gradle wrapper checksum, installs JDK 17 and SDK platform 37.2, and runs `assembleDebug`, unit tests and lint on a hosted runner, read-only and without secrets or caches. Instrumentation tests are not in CI yet, because they need an emulator runner; they ran locally (see Verification).
+- CI (`.github/workflows/android.yml`) runs on a hosted runner, read-only and without secrets or caches. It:
+  - validates the Gradle wrapper checksum;
+  - installs JDK 17 and SDK platform 37.2;
+  - runs `assembleDebug`, unit tests and lint;
+  - runs the backup-checker unit tests and verifies the merged manifest.
+- **Not in CI:** the emulator instrumentation test and the `bmgr` backup/transfer checks. They need an emulator runner (a separately reviewed CI change) and ran locally only (see Verification). The `bmgr` local-transport D2D mode proved unreliable to automate: the transport picked up `backup_local_transport_parameters` only intermittently, so an automated check could pass without testing anything. It is recorded as manual evidence, not a gate.
 - The release build is unsigned and unminified. Release signing stays a human-controlled step (docs/PR_REVIEW.md).

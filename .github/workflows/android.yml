@@ -36,3 +36,15 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew --no-daemon --stacktrace :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+      - name: Unit-test the manifest/backup checker (stdlib only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Verify merged manifest permissions and backup exclusions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B tools/check_backup_rules.py \
+            app/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml \
+            app/src/main/res/xml
