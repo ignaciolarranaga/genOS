@@ -1,0 +1,11 @@
+# Dependabot version updates (GO-007). Proposes PRs only; it never merges.
+# Every Dependabot PR changes CI or dependencies and therefore requires human
+# review under docs/PR_REVIEW.md. Add a "cargo" entry once Cargo.toml exists
+# (GO-001) and a "gradle" entry once the Android module exists (GO-003).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
