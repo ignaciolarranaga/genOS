@@ -1,6 +1,6 @@
 """Unit tests for check_golden.py (standard library only).
 
-Run: python3 -I -m unittest discover -s evals/tools -p 'test_*.py'
+Run: python3 -I -B -m unittest discover -s evals/tools -p 'test_*.py'
 """
 
 import copy

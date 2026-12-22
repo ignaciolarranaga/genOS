@@ -4,7 +4,7 @@
 Standard library only. It validates the dataset *shape* and the coverage
 requirements of GO-005; it does not run any generated app. Usage:
 
-    python3 -I evals/tools/check_golden.py evals/datasets/golden-v0.json
+    python3 -I -B evals/tools/check_golden.py evals/datasets/golden-v0.json
 
 Exit code 0 when valid, 1 with one message per problem otherwise.
 """

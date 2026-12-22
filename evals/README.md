@@ -11,8 +11,8 @@ This directory holds versioned evaluation data. See [docs/EVALS.md](../docs/EVAL
 Check the dataset (no third-party packages needed):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -I evals/tools/check_golden.py evals/datasets/golden-v0.json
-PYTHONDONTWRITEBYTECODE=1 python3 -I -m unittest discover -s evals/tools -p 'test_*.py'
+python3 -I -B evals/tools/check_golden.py evals/datasets/golden-v0.json
+python3 -I -B -m unittest discover -s evals/tools -p 'test_*.py'
 ```
 
 The checker validates the dataset only. Nothing runs generated apps yet; the replay runner is GO-025.
