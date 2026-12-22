@@ -33,7 +33,10 @@ TOP_LEVEL_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):")
 
 def check_text(name: str, text: str) -> list[str]:
     errors: list[str] = []
-    lines = text.splitlines()
+    # YAML quoting must not hide a key or value from the line-based rules
+    # ("pull_request_target":, contents: 'write', "uses": ...), so match on an
+    # unquoted copy. No rule here depends on quote characters.
+    lines = text.replace('"', "").replace("'", "").splitlines()
     top_keys = {m.group(1) for line in lines if (m := TOP_LEVEL_KEY.match(line))}
 
     if "permissions" not in top_keys:
@@ -57,7 +60,9 @@ def check_text(name: str, text: str) -> list[str]:
         if re.search(r"\bself-hosted\b", content):
             errors.append(f"{where}: self-hosted runners are forbidden for this repository's PR workflows")
 
-        if re.search(r"\bsecrets\.", content) and "secrets.GITHUB_TOKEN" not in content:
+        # Any other use of the secrets context: secrets.X, secrets[...],
+        # toJSON(secrets), `secrets: inherit` for reusable workflows.
+        if re.search(r"\bsecrets\b", content.replace("secrets.GITHUB_TOKEN", "")):
             errors.append(f"{where}: repository secrets must not be referenced by PR workflows")
 
         match = USES.match(line)

@@ -109,6 +109,42 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         self.assertEqual(errors_for(text), [])
 
+    # Quoting and alternate syntax must not bypass the rules.
+    def test_quoted_trigger_rejected(self):
+        self.assert_rejected(GOOD.replace("  pull_request:\n", '  "pull_request_target":\n'), "pull_request_target")
+
+    def test_quoted_inline_trigger_list_rejected(self):
+        text = GOOD.replace("on:\n  pull_request:\n  push:\n    branches: [main]\n", 'on: ["pull_request_target"]\n')
+        self.assert_rejected(text, "pull_request_target")
+
+    def test_quoted_write_permission_rejected(self):
+        self.assert_rejected(GOOD.replace("contents: read", "contents: 'write'"), "write permission")
+
+    def test_flow_mapping_write_permission_rejected(self):
+        self.assert_rejected(GOOD.replace("permissions:\n  contents: read", "permissions: { contents: write }"), "write permission")
+
+    def test_quoted_uses_key_rejected(self):
+        self.assert_rejected(GOOD.replace(f"- uses: {PIN}", '- "uses": actions/checkout@v4'), "full 40-char commit SHA")
+
+    def test_quoted_unpinned_ref_rejected(self):
+        self.assert_rejected(GOOD.replace(f"- uses: {PIN}", "- uses: 'actions/checkout@v4'"), "full 40-char commit SHA")
+
+    def test_secret_bracket_syntax_rejected(self):
+        self.assert_rejected(GOOD.replace('echo "hello"', "echo \"${{ secrets['DEPLOY_KEY'] }}\""), "secrets")
+
+    def test_secrets_inherit_rejected(self):
+        self.assert_rejected(GOOD.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    secrets: inherit\n"), "secrets")
+
+    def test_secret_next_to_github_token_rejected(self):
+        text = GOOD.replace('echo "hello"', 'echo "${{ secrets.GITHUB_TOKEN }} ${{ secrets.DEPLOY_KEY }}"')
+        self.assert_rejected(text, "secrets")
+
+    def test_tojson_secrets_rejected(self):
+        self.assert_rejected(GOOD.replace('echo "hello"', 'echo "${{ toJSON(secrets) }}"'), "secrets")
+
+    def test_github_token_alone_allowed(self):
+        self.assertEqual(errors_for(GOOD.replace('echo "hello"', 'echo "${{ secrets.GITHUB_TOKEN }}" > /dev/null')), [])
+
     def test_local_action_allowed(self):
         text = GOOD.replace(f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n",
                             f"      - uses: {PIN} # v4.2.2\n        with:\n          persist-credentials: false\n"

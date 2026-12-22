@@ -31,6 +31,8 @@ Residual issue: a PR's own CI runs the PR's version of the workflow and of any s
    - has a job without `timeout-minutes`;
    - interpolates attacker-controlled context (PR title/body/head ref, issue/comment bodies, commit messages, `github.head_ref`) directly into a `run:` script. Pass such values through `env:` instead.
 
+   Matching runs on a copy with YAML quote characters removed, so quoting (`"pull_request_target":`, `contents: 'write'`, `"uses":`) cannot hide a key or value. Any use of the `secrets` context other than `secrets.GITHUB_TOKEN` is rejected, including `secrets[...]`, `toJSON(secrets)` and `secrets: inherit`.
+
    The check is deliberately conservative and line-based; it may reject unusual formatting. If a legitimate future workflow needs an exception (for example `security-events: write` for code scanning), the exception must be a reviewed, narrowly scoped change to this script and this document, approved by a human.
 2. **Dependabot version updates for GitHub Actions** (`.github/dependabot.yml`, weekly). Dependabot proposes SHA bumps for pinned actions; it never merges. Its PRs change CI and therefore need human review.
 
