@@ -439,6 +439,21 @@
     {
       "id": "saveMatch",
       "op": "sequence",
+      "when": {
+        "kind": "not",
+        "operand": {
+          "kind": "binary",
+          "op": "eq",
+          "left": {
+            "kind": "state",
+            "id": "phase"
+          },
+          "right": {
+            "kind": "literal",
+            "value": "playing"
+          }
+        }
+      },
       "steps": [
         "recordMatch",
         "resetA",
