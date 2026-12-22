@@ -262,12 +262,25 @@ class StrictPayloadTest(unittest.TestCase):
             {"from": "2026-03-01"},
             {"from": "2026-03-01", "to": "2026-03-31", "tz": "UTC"},
             {"from": "March 1", "to": "2026-03-31"},
+            {"from": "2026-02-01", "to": "2026-02-30"},
+            {"from": "2026-13-01", "to": "2026-13-02"},
+            {"from": "2025-02-29", "to": "2025-03-01"},
+            {"from": "2026-04-31", "to": "2026-05-01"},
+            {"from": "2026-00-10", "to": "2026-01-10"},
+            {"from": "2026-3-01", "to": "2026-03-31"},
+            {"from": "2026-03-01", "to": 20260331},
         ):
             with self.subTest(bad=bad):
                 data = copy.deepcopy(base)
                 ci, ii = find(data, "assertions", "type", "aggregate")
                 data["cases"][ci]["assertions"][ii]["where"] = {"date": bad}
                 self.assert_rejected(data, ".where must be")
+
+    def test_real_calendar_dates_accepted(self):
+        data = load()
+        ci, ii = find(data, "assertions", "type", "aggregate")
+        data["cases"][ci]["assertions"][ii]["where"] = {"date": {"from": "2024-02-29", "to": "2024-02-29"}}
+        self.assertEqual(check_golden.check_dataset(data), [])
 
     def test_denied_effect_vocabulary(self):
         for bad in ("telepathy", "Network", "network "):

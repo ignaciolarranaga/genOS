@@ -11,6 +11,7 @@ Exit code 0 when valid, 1 with one message per problem otherwise.
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import re
@@ -136,13 +137,21 @@ def is_scalar_map(value: object) -> bool:
     )
 
 
+def parse_date(value: object) -> datetime.date | None:
+    """A real calendar date in strict YYYY-MM-DD form, else None."""
+    if not isinstance(value, str) or not DATE_RE.match(value):
+        return None
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError:  # for example 2026-02-30 or 2026-13-01
+        return None
+
+
 def is_date_range(value: object) -> bool:
-    return (
-        isinstance(value, dict)
-        and set(value) == {"from", "to"}
-        and all(isinstance(value[k], str) and DATE_RE.match(value[k]) for k in ("from", "to"))
-        and value["from"] <= value["to"]
-    )
+    if not isinstance(value, dict) or set(value) != {"from", "to"}:
+        return False
+    start, end = parse_date(value["from"]), parse_date(value["to"])
+    return start is not None and end is not None and start <= end
 
 
 def is_where(value: object) -> bool:
