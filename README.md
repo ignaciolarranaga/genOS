@@ -67,6 +67,7 @@ Rust owns contracts, compiler, runtime, state, permissions, orchestrator, persis
 | [docs/APP_SPEC.md](docs/APP_SPEC.md) | Proposed formal application language |
 | [docs/EVALS.md](docs/EVALS.md) | Functional, model and adversarial evaluation |
 | [SECURITY.md](SECURITY.md) | Trust boundaries, vulnerability reporting and secure development |
+| [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Trust boundaries, ranked abuse cases and testable controls |
 | [docs/PR_REVIEW.md](docs/PR_REVIEW.md) | Automated and independent review/merge policy |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution lifecycle and quality standards |
 | [docs/adr/0001-rust-first.md](docs/adr/0001-rust-first.md) | Key architecture decision |

@@ -12,6 +12,8 @@ genOS is currently a design project, not a security-certified OS. No production 
 
 ## Threat register (initial)
 
+This table is the summary. Trust boundaries, ranked abuse cases and testable controls with owning backlog tasks live in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
 | Threat | Mitigation | Verification |
 | --- | --- | --- |
 | Spec/parser malformed input or resource exhaustion | Size, depth, types, step/time/memory budgets; checked integer arithmetic | Property tests/fuzz, quotas and cancellation |
