@@ -1,0 +1,8 @@
+# Development/CI-only dependencies for check_schema_fixtures.py (GO-002).
+# Not a runtime dependency. Pure-Python wheels only, pinned by SHA-256 from
+# PyPI; install with:
+#   python3 -m pip install --require-hashes --no-deps --only-binary=:all: -r evals/fixtures/appspec/requirements-dev.txt
+# Licenses: jsonschema MIT, attrs MIT, pyrsistent MIT.
+jsonschema==4.17.3 --hash=sha256:a870ad254da1a8ca84b6a2905cac29d265f805acc57af304784962a2aa6508f6
+attrs==24.2.0 --hash=sha256:81921eb96de3191c8258c199618104dd27ac608d9366f5e35d011eae1867ede2
+pyrsistent==0.20.0 --hash=sha256:c55acc4733aad6560a7f5f818466631f07efc001fd023f34a6c203f8b6df0f0b

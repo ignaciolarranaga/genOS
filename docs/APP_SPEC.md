@@ -96,10 +96,13 @@ Passing the schema is necessary but not sufficient. The fixture checker asserts 
 - **Semantic-invalid (12):** duplicate entity ID, duplicate action ID, missing entity, action and field references, type mismatch, invalid range, arithmetic on a boolean, unknown state, recursive sequence, storage without `storage:self`, initial value outside range.
 - **Limits (1):** expression nested 40 levels deep. Fixtures over 256 KiB are not committed; GO-010 tests should generate them at test time.
 
-Run the checks (development only; `jsonschema` is not a repository dependency):
+`behavior.json` holds behavioral regression scenarios for the valid fixtures, given as dispatch sequences with expected rejections, state and record counts. The interpreter (GO-014) must execute them. Until then, the checker replays them through a small reference simulator, which is a test oracle for the fixture subset and not the runtime. The checker also lints valid fixtures: a `sequence` that contains a guarded step must carry its own guard, so a dispatch while the guard is false cannot run part of the transaction.
+
+Run the checks. `jsonschema` is a development/CI-only dependency, pinned by hash to pure-Python wheels. CI runs the same commands in `.github/workflows/appspec-fixtures.yml`:
 
 ```sh
-python3 -m venv /tmp/genos-venv && /tmp/genos-venv/bin/pip install 'jsonschema==4.23.0'
+python3 -m venv /tmp/genos-venv
+/tmp/genos-venv/bin/python -m pip install --require-hashes --no-deps --only-binary=:all: -r evals/fixtures/appspec/requirements-dev.txt
 /tmp/genos-venv/bin/python -I -B evals/fixtures/appspec/check_schema_fixtures.py
 ```
 

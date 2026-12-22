@@ -1,0 +1,31 @@
+name: AppSpec fixture checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  appspec-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install hash-pinned checker dependencies into a throwaway venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
+            --require-hashes --no-deps --only-binary=:all: \
+            -r evals/fixtures/appspec/requirements-dev.txt
+      - name: Validate schema, fixtures and behavior scenarios
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -I -B evals/fixtures/appspec/check_schema_fixtures.py
