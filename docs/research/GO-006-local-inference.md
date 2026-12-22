@@ -24,37 +24,41 @@ Date: 2026-12-22. All numbers below are measured unless marked *not measured*.
 | Qwen2.5-0.5B-Instruct Q4_K_M | `Qwen/Qwen2.5-0.5B-Instruct-GGUF` @ `9217f5db79a2` | Apache-2.0 (model card + LICENSE file) | `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db` | 469 MiB |
 | Qwen2.5-1.5B-Instruct Q4_K_M | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` @ `91cad51170dc` | Apache-2.0 (model card + LICENSE file) | `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e` | 1066 MiB |
 
-Not every Qwen2.5 size is Apache-2.0 (for example, the 3B uses a different license). Check each model's own license before adding it. Other models already present on the host (Llama 3.2 1B, Gemma 3 1B) were **not** used: their provenance could not be tied to a pinned source, and their licenses carry extra terms.
+Not every Qwen2.5 size is Apache-2.0. For example, `Qwen/Qwen2.5-3B-Instruct-GGUF` declares `license: other` / `qwen-research` in its Hugging Face metadata. Check each model's own license before adding it. Other GGUF files already present on the host were **not** used, because their provenance could not be tied to a pinned source.
 
 ## Results
 
-Wall time is end-to-end per request, including model load. With n = 10, p95 is effectively the maximum.
+Wall time is end-to-end per request, including model load. With n = 10, p95 is effectively the maximum. The grammar variants are cumulative transforms of the full schema: (a) the schema unchanged; (b) boolean subschemas replaced by `{}`; (c) plus bounds capped at 8 items / 60 characters; (d) plus parent `required`/`properties` pushed into `oneOf` branches. (d) is what `make_generation_schema.py` produces.
 
 | Configuration | n | JSON parses (strict) | Schema-valid | Wall p50 (s) | Wall p95 (s) | Decode tok/s (median) | Output tokens (median) | Peak RSS (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 0.5B, unconstrained | 10 | 2/10 | 1/10 | 2.42 | 3.70 | 215 | 273 | 959 |
-| 0.5B, raw schema as grammar | 10 | 10/10 | 0/10 | 2.68 | 6.24 | 217 | 318 | 1026 |
-| **0.5B, generation profile** | 10 | 10/10 | **10/10** | 3.17 | 4.69 | 187 | 344 | 987 |
+| 0.5B, (a) raw schema as grammar | 10 | — | 0/10 | 0.62 | 0.64 | — | — | 42 |
+| 0.5B, (b) `true`→`{}` only | 10 | 2/10 | 1/10 | 3.16 | 5.20 | 118 | 273 | 955 |
+| 0.5B, (c) (b) + capped bounds | 10 | 10/10 | 0/10 | 2.68 | 6.24 | 217 | 318 | 1026 |
+| **0.5B, (d) generation profile** | 10 | 10/10 | **10/10** | 3.17 | 4.69 | 187 | 344 | 987 |
 | 1.5B, unconstrained | 10 | 0/10 | 0/10 | 4.15 | 6.23 | 145 | 378 | 2073 |
-| 1.5B, raw schema as grammar | 10 | 10/10 | 0/10 | 5.73 | 8.75 | 145 | 570 | 2142 |
-| **1.5B, generation profile** | 10 | 10/10 | **10/10** | 3.94 | 6.20 | 124 | 322 | 2094 |
+| 1.5B, (a) raw schema as grammar | 10 | — | 0/10 | 0.63 | 0.64 | — | — | 42 |
+| 1.5B, (b) `true`→`{}` only | 10 | 0/10 | 0/10 | 4.96 | 10.26 | 102 | 378 | 2067 |
+| 1.5B, (c) (b) + capped bounds | 10 | 10/10 | 0/10 | 5.73 | 8.75 | 145 | 570 | 2142 |
+| **1.5B, (d) generation profile** | 10 | 10/10 | **10/10** | 3.94 | 6.20 | 124 | 322 | 2094 |
 | 1.5B, unconstrained, network denied | 3 | 0/3 | 0/3 | 4.23 | 6.23 | 145 | 423 | 2069 |
 | **1.5B, generation profile, network denied** | 3 | 3/3 | **3/3** | 3.70 | 5.71 | 153 | 331 | 2094 |
 
-Raw per-request metrics (no model output, no prompts) are in [`go-006-results/`](go-006-results/). There were 0 timeouts and 0 non-zero exits across all 66 requests.
+Raw per-request metrics (no model output, no prompts) are in [`go-006-results/`](go-006-results/). Across all 106 requests there were 0 timeouts. The only non-zero exits are the 20 (a) runs, which exit 1 at schema conversion. All 20 (b) runs record `grammar_failed` and still exit 0 (finding 3).
 
 **Beyond schema validity** (heuristic, not the compiler): among the 10 schema-valid outputs from each model, every reference resolved in **10/10 for the 1.5B** model (entities, fields, actions, screens, states). For the 0.5B model only 4/10 resolved; the rest pointed lists or `values` at fields their entity did not define. No output requested a capability beyond `storage:self`/`ui`. Behavioral correctness was **not** evaluated. That requires the golden dataset (GO-005) and the replay runner (GO-025).
 
 ## Findings
 
 1. **Unconstrained output is not usable as-is.** Both models often wrapped JSON in Markdown fences despite the instructions. With fences stripped, 4/10 (0.5B) and 8/10 (1.5B) parsed, but only one output overall was schema-valid. Constrained decoding is required.
-2. **The AppSpec schema cannot be used directly as a llama.cpp grammar.** With build 8680:
-   - Boolean subschemas (`"id": true`) are rejected ("Unrecognized schema: true").
-   - Large bounds (`maxItems: 1000`, `maxLength: 4096`) fail grammar parsing ("number of repetitions exceeds sane defaults").
-   - Parent-level `required`/`properties` next to `oneOf` are not applied to the branches, so constrained output omitted `id`/`op` in actions (0/20 valid).
-3. **Silent fallback.** When grammar parsing failed (finding 2, bounds), `llama-completion` printed an error to stderr but **still generated unconstrained output and exited 0**. An adapter (GO-021) must treat a grammar failure as a hard error, for example by preparsing the grammar or by checking for the diagnostic, and never trust the exit code alone.
+2. **The AppSpec schema cannot be used directly as a llama.cpp grammar.** With build 8680, each issue was measured in 20 runs:
+   - (a) Boolean subschemas (`"id": true`) are rejected ("Unrecognized schema: true"), and the process exits 1 before generating.
+   - (b) Large bounds (`maxItems: 1000`, `maxLength: 4096`) fail grammar parsing ("number of repetitions exceeds sane defaults").
+   - (c) Parent-level `required`/`properties` next to `oneOf` are not applied to the branches, so constrained output omitted `id`/`op` in actions (0/20 valid).
+3. **Silent fallback.** In configuration (b), grammar parsing failed in 20/20 runs, yet `llama-completion` printed the error to stderr, **still generated unconstrained output and exited 0**. The parse and validity rates match the unconstrained rows. An adapter (GO-021) must treat a grammar failure as a hard error, for example by preparsing the grammar or by checking for the diagnostic, and never trust the exit code alone.
 4. **A derived generation profile fixes constrained decoding.** [`make_generation_schema.py`](../../tools/inference-bench/make_generation_schema.py) replaces `true` with `{}`, caps the bounds (8 items, 60 characters) and pushes parent `required`/`properties` into `oneOf` branches. With it, both models produced 20/20 schema-valid AppSpecs. The profile is only a decoding aid. Outputs are still validated against the full schema, and the compiler and policy remain authoritative. The caps also limit app size, which is fine for the MVP's small apps and must be revisited for larger ones.
-5. **Offline after provisioning works.** Runs under `sandbox-exec` with `(deny network*)` succeeded with identical behavior. In the same sandbox, a control `curl https://huggingface.co` failed with "Could not resolve host" (exit 6), which confirms the sandbox really blocked networking.
+5. **Offline after provisioning works.** Runs under `sandbox-exec` with `(deny network*)` produced byte-identical outputs to the corresponding network-enabled runs (B01–B03, compared with `cmp`, for both the unconstrained and profile configurations). In the same sandbox, a control `curl https://huggingface.co` failed with "Could not resolve host" (exit 6), which confirms the sandbox really blocked networking.
 6. **Size versus quality:** the 1.5B model costs about 2.1× the peak memory (about 2.1 GiB versus 1.0 GiB) and decodes slower, but its outputs were internally consistent, where the 0.5B model's mostly were not. End-to-end latency was similar because output length dominates.
 
 ## Engine comparison
