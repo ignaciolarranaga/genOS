@@ -29,3 +29,8 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/venv/bin/python" -I -B evals/fixtures/appspec/check_schema_fixtures.py
+      - name: Unit-test the manifest structure checks (stdlib only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B -m unittest discover -s evals/fixtures/appspec -p 'test_*.py' -v

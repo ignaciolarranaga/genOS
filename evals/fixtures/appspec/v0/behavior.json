@@ -1,5 +1,5 @@
 {
-  "description": "Behavioral regression scenarios for valid fixtures. Executed by the interpreter tests (GO-014); check_schema_fixtures.py verifies that referenced fixtures, actions and state exist. Dispatch semantics: a false guard on a dispatched action rejects it with no state change; inside a sequence a false guard skips that step; a sequence is one transaction.",
+  "description": "Behavioral regression scenarios for valid fixtures. Executed by the interpreter tests (GO-014). manifest_checks.py validates structure and references; check_schema_fixtures.py replays them in a reference simulator that covers only this dispatch subset (not rollback, checked arithmetic or policy isolation). Dispatch semantics: a false guard on a dispatched action rejects it with no state change; inside a sequence a false guard skips that step; a sequence is one transaction.",
   "scenarios": [
     {
       "id": "save-mid-game-is-rejected",

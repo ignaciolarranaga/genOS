@@ -22,8 +22,14 @@ Checks, driven by evals/fixtures/appspec/v0/expectations.json:
 - every fixture file on disk is listed in expectations.json and vice versa;
 - lint on valid fixtures: a `sequence` containing a guarded step must carry
   its own guard (otherwise a mid-state dispatch runs a partial transaction);
-- behavior.json scenarios replay through a tiny *reference simulator* (test
-  oracle for the fixture subset only, NOT the runtime; GO-014 owns semantics).
+- expectations.json and behavior.json are first validated structurally by
+  manifest_checks.py (stdlib; exact keys, uniqueness, references, coverage).
+  Any structural problem fails before fixtures are evaluated;
+- behavior.json scenarios replay through a tiny *reference simulator*. It is a
+  test oracle for the documented dispatch subset only (state, guards, sequence,
+  create, record count). It does NOT establish the real interpreter's
+  transactional rollback, checked arithmetic, step budgets or policy/data
+  isolation; the GO-014 runtime tests remain required for those.
 """
 
 from __future__ import annotations
@@ -39,7 +45,12 @@ except ImportError:  # pragma: no cover - environment guard
     print("jsonschema is not installed; see the module docstring", file=sys.stderr)
     sys.exit(2)
 
-REPO = pathlib.Path(__file__).resolve().parents[3]
+HERE = pathlib.Path(__file__).resolve().parent
+# `-I` does not put the script directory on sys.path; add only this directory.
+sys.path.insert(0, str(HERE))
+import manifest_checks  # noqa: E402
+
+REPO = HERE.parents[2]
 FIXTURES = REPO / "evals" / "fixtures" / "appspec" / "v0"
 SCHEMA = REPO / "schemas" / "appspec-v0.schema.json"
 DOC = REPO / "docs" / "APP_SPEC.md"
@@ -141,16 +152,16 @@ def lint_valid(name: str, spec: dict) -> list[str]:
     return problems
 
 
-def check_behavior(failures: list[str]) -> int:
-    scenarios = json.loads((FIXTURES / "behavior.json").read_text(encoding="utf-8"))["scenarios"]
+def load_fixture(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def check_behavior(behavior: dict, failures: list[str]) -> int:
+    """Replay scenarios. Call only after manifest_checks accepted `behavior`."""
+    scenarios = behavior["scenarios"]
     for scenario in scenarios:
         where = f"behavior.json:{scenario['id']}"
-        spec = json.loads((FIXTURES / scenario["fixture"]).read_text(encoding="utf-8"))
-        sim = Simulator(spec)
-        unknown = [a for a in scenario["dispatch"] if a not in sim.actions]
-        if unknown:
-            failures.append(f"{where}: unknown actions {unknown}")
-            continue
+        sim = Simulator(load_fixture(scenario["fixture"]))
         rejected = [i for i, a in enumerate(scenario["dispatch"]) if not sim.dispatch(a)]
         expect = scenario["expect"]
         if rejected != expect["rejected"]:
@@ -176,6 +187,15 @@ def main() -> int:
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
     manifest = json.loads((FIXTURES / "expectations.json").read_text(encoding="utf-8"))
+    behavior = json.loads((FIXTURES / "behavior.json").read_text(encoding="utf-8"))
+    structural = manifest_checks.check_manifest(manifest)
+    if not structural:
+        structural = manifest_checks.check_behavior_manifest(behavior, manifest, load_fixture)
+    if structural:
+        for failure in structural:
+            print(failure, file=sys.stderr)
+        print("manifest structure invalid; no fixtures evaluated", file=sys.stderr)
+        return 1
     failures: list[str] = []
 
     listed = {entry["fixture"] for entry in manifest["fixtures"]}
@@ -218,7 +238,7 @@ def main() -> int:
         else:
             failures.append(f"{name}: unknown layer {layer!r}")
 
-    scenario_count = check_behavior(failures)
+    scenario_count = check_behavior(behavior, failures)
 
     for failure in failures:
         print(failure, file=sys.stderr)
