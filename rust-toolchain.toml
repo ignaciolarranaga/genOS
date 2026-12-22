@@ -1,0 +1,5 @@
+# Pinned toolchain (see docs/adr/0002-rust-toolchain.md). Bump in a reviewed PR.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
