@@ -402,3 +402,53 @@ fn contract_version_mismatch_is_rejected_before_calling_engine() {
     );
     assert!(engine.requests().is_empty());
 }
+
+fn run_max(engine: &FakeEngine) -> Result<GenerationResponse, EngineError> {
+    let limits = Limits {
+        max_output_tokens: u32::MAX,
+        ..Limits::default()
+    };
+    generate_bounded(
+        engine,
+        &request(u32::MAX),
+        &limits,
+        &CancellationToken::new(),
+        None,
+    )
+}
+
+#[test]
+fn token_overflow_at_maximum_budget_is_a_typed_error_not_a_panic() {
+    // A saturating sum would clamp to `u32::MAX`, pass the `<= budget` check
+    // and then overflow on accumulation. Checked arithmetic must reject it.
+    for script in [
+        grouped(&[("a", u32::MAX - 1), ("b", 5)]),
+        grouped(&[("a", u32::MAX), ("b", 1)]),
+        grouped(&[("a", u32::MAX), ("b", u32::MAX)]),
+    ] {
+        let engine = FakeEngine::new([FakeOutcome::Runaway(script)]);
+        assert_eq!(run_max(&engine), Err(EngineError::TokenBudgetExceeded));
+    }
+}
+
+#[test]
+fn reaching_maximum_representable_budget_exactly_is_accepted() {
+    let engine = FakeEngine::new([FakeOutcome::Runaway(grouped(&[
+        ("a", u32::MAX - 1),
+        ("b", 1),
+    ]))]);
+    assert_eq!(run_max(&engine).map(|r| r.tokens), Ok(u32::MAX));
+}
+
+#[test]
+fn well_behaved_fake_stops_without_overflow_at_maximum_budget() {
+    let engine = FakeEngine::new([FakeOutcome::Grouped(grouped(&[("a", u32::MAX), ("b", 1)]))]);
+    assert_eq!(
+        run_max(&engine),
+        Ok(GenerationResponse {
+            text: "a".to_owned(),
+            tokens: u32::MAX,
+            finish: FinishReason::TokenBudgetReached,
+        })
+    );
+}

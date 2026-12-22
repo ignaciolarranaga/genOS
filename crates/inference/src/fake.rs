@@ -151,13 +151,13 @@ fn stream(
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        if used.saturating_add(*tokens) > budget {
+        let Some(next) = used.checked_add(*tokens).filter(|total| *total <= budget) else {
             return Ok(FinishReason::TokenBudgetReached);
-        }
+        };
         if sink.on_chunk(chunk, *tokens) == ChunkControl::Stop {
             return Err(EngineError::Cancelled);
         }
-        used = used.saturating_add(*tokens);
+        used = next;
     }
     Ok(FinishReason::EndOfOutput)
 }

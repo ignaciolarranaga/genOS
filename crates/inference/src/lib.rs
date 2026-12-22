@@ -277,11 +277,8 @@ pub fn validate_request(
     if request.instructions.is_empty() {
         return Err(InvalidRequest::EmptyInstructions);
     }
-    let prompt_bytes = request
-        .instructions
-        .len()
-        .saturating_add(request.data.len());
-    if prompt_bytes > limits.max_prompt_bytes {
+    let prompt_bytes = request.instructions.len().checked_add(request.data.len());
+    if prompt_bytes.is_none_or(|bytes| bytes > limits.max_prompt_bytes) {
         return Err(InvalidRequest::PromptTooLarge);
     }
     if request.max_output_tokens == 0 || request.max_output_tokens > limits.max_output_tokens {
@@ -314,16 +311,24 @@ impl ChunkSink for BoundedSink<'_, '_> {
             self.violation = Some(EngineError::ProtocolViolation);
             return ChunkControl::Stop;
         }
-        if self.tokens.saturating_add(tokens) > self.max_tokens {
-            self.violation = Some(EngineError::TokenBudgetExceeded);
-            return ChunkControl::Stop;
-        }
-        if self.text.len().saturating_add(chunk.len()) > self.max_bytes {
-            self.violation = Some(EngineError::OutputLimitExceeded);
-            return ChunkControl::Stop;
+        // Checked (not saturating) arithmetic: an overflow is itself a budget
+        // violation, so a total can never clamp to `u32::MAX` and pass.
+        let total_tokens = match self.tokens.checked_add(tokens) {
+            Some(total) if total <= self.max_tokens => total,
+            _ => {
+                self.violation = Some(EngineError::TokenBudgetExceeded);
+                return ChunkControl::Stop;
+            }
+        };
+        match self.text.len().checked_add(chunk.len()) {
+            Some(total) if total <= self.max_bytes => {}
+            _ => {
+                self.violation = Some(EngineError::OutputLimitExceeded);
+                return ChunkControl::Stop;
+            }
         }
         self.text.push_str(chunk);
-        self.tokens += tokens;
+        self.tokens = total_tokens;
         if let Some(forward) = self.forward.as_mut()
             && forward.on_chunk(chunk, tokens) == ChunkControl::Stop
         {
